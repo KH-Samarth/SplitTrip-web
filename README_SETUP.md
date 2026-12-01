@@ -59,13 +59,13 @@ Open the local URL printed by Vite, usually `http://localhost:5173`.
 - Generated trips are saved to MySQL using the existing trip and itinerary tables.
 - Generated trip and day-by-day activities are saved to MySQL.
 - Dashboard loads trips belonging to the signed-in user.
-- Trip cards open a day-by-day itinerary view.
-- Existing backend endpoints for members, expenses, equal splits, balances and settlements remain available for the Android app / future website screens.
+- Trip cards open a full-page workspace at `/trips/<trip_id>`. The Dashboard is available at `/dashboard`.
+- The workspace includes Overview, Itinerary, Expenses and Members sections. Existing itinerary, expense, balance and settlement API requests are used without changing the backend contract.
 
 ## Important limitations
 
 - Login currently returns a user record but does not issue a session token or enforce authorization on API routes. This is a college-project prototype, not production authentication.
-- Expense and settlement APIs are retained, but a dedicated expenses screen is not part of this website iteration.
+- When deploying the built website, configure the static host to serve `index.html` for `/dashboard` and `/trips/*` so direct navigation and refresh work.
 - AI-discovered place details, coordinates and prices are approximate and may be wrong. The optimizer is deterministic, but its output is only as reliable as its candidate data. Verify locations, local conditions, prices, transport and opening hours independently.
 - The current planner uses AI for place discovery and preference scoring; budget/time selection, day grouping and stop ordering are algorithmic. It is not a live map-routing engine.
 - Do not commit `.env` files or real API keys. If a key has been committed or shared outside a private environment, rotate it.
