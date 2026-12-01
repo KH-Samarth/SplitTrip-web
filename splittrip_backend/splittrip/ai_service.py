@@ -40,7 +40,7 @@ def generate_place_candidates(destination, days, budget=None, preferences=""):
 Total attraction budget per person in INR: {budget if budget is not None else 'not specified'}.
 Traveller preferences: {preferences or 'a balanced mix of popular attractions, food and relaxed experiences'}.
 
-Do NOT write a day-by-day itinerary. Return 18 to 30 DISTINCT real attraction/place candidates in this JSON shape:
+Do NOT write a day-by-day itinerary. Return 18 to 25 DISTINCT real attraction/place candidates in this JSON shape:
 {{
  "title":"Short trip title",
  "summary":"Brief overview",
@@ -76,8 +76,14 @@ Rules:
         response = client.chat.completions.create(
             model=model,
             temperature=0.4,
+            max_completion_tokens=8192,
+            reasoning_effort="low",
+            reasoning_format="hidden",
             messages=[
-                {"role": "system", "content": "You are a careful travel research assistant. Return valid JSON only and never invent certainty."},
+                {
+                    "role": "system",
+                    "content": "You are a careful travel research assistant. Return valid JSON only and never invent certainty."
+                },
                 {"role": "user", "content": prompt},
             ],
             response_format={"type": "json_object"},
