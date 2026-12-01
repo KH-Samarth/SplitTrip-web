@@ -30,9 +30,10 @@ splittrip_backend/
    DESCRIBE expenses;
    ```
 
-   The current app expects `users.username`, `users.email`, `users.password_hash`; `trips.title`, `trips.description`, `trips.created_by`; and `itinerary.activity_time` plus `itinerary.notes`. Do not blindly rerun schema creation to change existing tables.
+   The current app expects `users.username`, `users.email`, `users.password_hash`; `trips.title`, `trips.description`, `trips.created_by`; and `itinerary.activity_time`, `itinerary.notes`, `itinerary.duration_minutes`, and `itinerary.sort_order`. Do not blindly rerun schema creation to change existing tables.
 
-3. If the existing `expenses` table already exists with `id`, `trip_id`, `paid_by`, `amount`, and `description`, run `migration_add_expense_splits.sql` in MySQL Workbench. If this is a brand-new database, run `schema.sql` instead.
+3. If the existing `expenses` table does not have `expense_date`, run `migration_add_expense_date.sql` in MySQL Workbench. It backfills existing rows from `created_at`. If `expense_splits` is also missing, run `migration_add_expense_splits.sql`. For a brand-new database, run `schema.sql` instead.
+   For an existing `itinerary` table, also run `migration_add_itinerary_customization.sql`; it adds nullable duration and ordering fields without rewriting existing itinerary rows.
 4. In this folder, activate your virtual environment and install dependencies:
 
    ```bash
@@ -73,6 +74,7 @@ Health check: `GET http://127.0.0.1:5000/health`
 | DELETE | `/api/trips/<trip_id>/members/<user_id>` | Remove member |
 | GET/POST | `/api/trips/<id>/itinerary` | List/add itinerary item |
 | PATCH/DELETE | `/api/itinerary/<item_id>` | Update/delete itinerary item |
+| PATCH | `/api/trips/<id>/itinerary/schedule` | Atomically reorder activities and recalculate the day's times; accepts `day_number`, all non-meal `activity_ids` in desired order, and optional `duration_updates` |
 | POST/GET | `/api/trips/<id>/expenses` | Add/list expenses |
 | GET | `/api/expenses/<expense_id>/splits` | List the calculated shares for an expense |
 
@@ -86,11 +88,12 @@ Body → raw → JSON:
 {
   "paid_by": 1,
   "amount": 100.00,
-  "description": "Dinner"
+  "description": "Dinner",
+  "expense_date": "2026-12-01"
 }
 ```
 
-The backend splits the amount equally among the trip's **current members**, including the payer, because that is how the teammate's submitted code works. Any leftover paise from a split is distributed one paise at a time so the shares add up exactly to the expense total. The payer must be a member of that trip.
+`expense_date` is optional; when omitted, the backend uses the current date. Dates must use `YYYY-MM-DD`. The backend splits the amount equally among the trip's **current members**, including the payer. Any leftover paise from a split is distributed one paise at a time so the shares add up exactly to the expense total. The payer must be a member of that trip.
 
 Then inspect the shares with:
 

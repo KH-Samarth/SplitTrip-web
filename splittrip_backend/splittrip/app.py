@@ -9,6 +9,7 @@ from mysql.connector import IntegrityError, Error
 from .db import get_connection
 from .ai_service import generate_place_candidates, AIConfigurationError, AIProviderError
 from .planner import optimize_itinerary
+from .itinerary_schedule import is_meal_break, schedule_itinerary_day
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -18,6 +19,16 @@ CORS(app, resources={r"/api/*": {"origins": os.getenv("CORS_ORIGINS", "http://lo
 
 def data():
     return request.get_json(silent=True) or {}
+
+def valid_itinerary_duration(value):
+    return value is None or (
+        isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 1440
+    )
+
+def valid_itinerary_sort_order(value):
+    return value is None or (
+        isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    )
 
 def fail(message, status=400):
     return jsonify({"error": message}), status
@@ -117,6 +128,30 @@ def serialize_trip(row):
     return item
 
 
+def parse_expense_date(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
+
+
+def serialize_expense_date(expense_date):
+    if isinstance(expense_date, datetime):
+        expense_date = expense_date.date()
+    if isinstance(expense_date, date):
+        return expense_date.isoformat()
+    return expense_date
+
+
+def serialize_expense(row):
+    item = dict(row)
+    item["expense_date"] = serialize_expense_date(item.get("expense_date"))
+    return item
+
+
 # HYBRID AI + ALGORITHM TRIP GENERATION
 @app.post("/api/ai/generate")
 def generate_ai_trip():
@@ -202,13 +237,18 @@ def generate_ai_trip():
             trip_id = cur.lastrowid
             cur.execute("INSERT INTO trip_members (trip_id,user_id) VALUES (%s,%s)", (trip_id, created_by))
             for day in plan["days"]:
-                for activity in day["activities"]:
+                for activity_index, activity in enumerate(day["activities"]):
                     notes = activity["notes"]
                     if day["theme"]:
                         notes = f"{day['theme']}\n{notes}".strip()
                     cur.execute(
-                        "INSERT INTO itinerary (trip_id,day_number,activity,activity_time,notes) VALUES (%s,%s,%s,%s,%s)",
-                        (trip_id, day["day_number"], activity["activity"], activity["time"], notes))
+                        """INSERT INTO itinerary
+                           (trip_id,day_number,activity,activity_time,duration_minutes,sort_order,notes)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                        (trip_id, day["day_number"], activity["activity"], activity["time"],
+                         activity.get("duration_minutes"),
+                         activity.get("sort_order", activity_index),
+                         notes))
             conn.commit()
         except Exception:
             conn.rollback()
@@ -392,24 +432,162 @@ def remove_member(trip_id, user_id):
 @app.get("/api/trips/<int:trip_id>/itinerary")
 def list_itinerary(trip_id):
     try:
-        return jsonify(query_all(
-            "SELECT * FROM itinerary WHERE trip_id=%s ORDER BY day_number,activity_time,id",
-            (trip_id,)))
+        items = query_all(
+            """SELECT * FROM itinerary WHERE trip_id=%s
+               ORDER BY day_number,
+                        CASE WHEN sort_order IS NULL THEN 0 ELSE 1 END,
+                        CASE WHEN sort_order IS NULL THEN activity_time END,
+                        CASE WHEN sort_order IS NULL THEN id END,
+                        sort_order,id""",
+            (trip_id,))
+        by_day = {}
+        for item in items:
+            by_day.setdefault(item["day_number"], []).append(item)
+        for day_items in by_day.values():
+            warnings = schedule_itinerary_day(day_items)["warnings"]
+            for item in day_items:
+                item["schedule_warnings"] = warnings
+        return jsonify(items)
     except Error as exc:
         return fail(str(exc), 500)
+
+@app.patch("/api/trips/<int:trip_id>/itinerary/schedule")
+def update_itinerary_schedule(trip_id):
+    d = data()
+    day = d.get("day_number")
+    activity_ids = d.get("activity_ids")
+    duration_updates = d.get("duration_updates", [])
+    if not isinstance(day, int) or isinstance(day, bool) or day < 1:
+        return fail("day_number must be a positive integer")
+    if not isinstance(activity_ids, list) or any(
+        not isinstance(item_id, int) or isinstance(item_id, bool) or item_id < 1
+        for item_id in activity_ids
+    ):
+        return fail("activity_ids must be a list of positive integer IDs")
+    if len(set(activity_ids)) != len(activity_ids):
+        return fail("activity_ids cannot contain duplicates")
+    if not isinstance(duration_updates, list):
+        return fail("duration_updates must be a list")
+    updates_by_id = {}
+    for update in duration_updates:
+        if not isinstance(update, dict):
+            return fail("Each duration update must include an activity ID and duration")
+        item_id = update.get("id")
+        duration = update.get("duration_minutes")
+        if (
+            not isinstance(item_id, int)
+            or isinstance(item_id, bool)
+            or item_id < 1
+            or not valid_itinerary_duration(duration)
+            or duration is None
+        ):
+            return fail("Duration updates require an activity ID and duration from 1 to 1440")
+        if item_id in updates_by_id:
+            return fail("duration_updates cannot contain duplicate activity IDs")
+        if "notes" in update and update["notes"] is not None and not isinstance(update["notes"], str):
+            return fail("Duration update notes must be null or text")
+        updates_by_id[item_id] = {"duration_minutes": duration}
+        if "notes" in update:
+            updates_by_id[item_id]["notes"] = update["notes"]
+
+    connection = None
+    cursor = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            """SELECT * FROM itinerary
+               WHERE trip_id=%s AND day_number=%s
+               ORDER BY CASE WHEN sort_order IS NULL THEN 0 ELSE 1 END,
+                        CASE WHEN sort_order IS NULL THEN activity_time END,
+                        CASE WHEN sort_order IS NULL THEN id END,
+                        sort_order,id
+               FOR UPDATE""",
+            (trip_id, day),
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            connection.rollback()
+            return fail("No itinerary entries exist for this day", 404)
+
+        activities_by_id = {
+            item["id"]: item for item in rows if not is_meal_break(item)
+        }
+        if set(activity_ids) != set(activities_by_id):
+            connection.rollback()
+            return fail("activity_ids must include every activity for this day exactly once")
+        if not set(updates_by_id).issubset(activities_by_id):
+            connection.rollback()
+            return fail("Meal breaks cannot be edited as activities")
+
+        scheduled_rows = [dict(item) for item in rows]
+        for item in scheduled_rows:
+            if item["id"] in updates_by_id:
+                item.update(updates_by_id[item["id"]])
+        result = schedule_itinerary_day(scheduled_rows, activity_ids)
+        for item in result["items"]:
+            cursor.execute(
+                """UPDATE itinerary
+                   SET activity_time=%s,sort_order=%s,duration_minutes=%s,notes=%s
+                   WHERE id=%s AND trip_id=%s AND day_number=%s""",
+                (
+                    item["activity_time"],
+                    item["sort_order"],
+                    item.get("duration_minutes"),
+                    item.get("notes"),
+                    item["id"],
+                    trip_id,
+                    day,
+                ),
+            )
+        connection.commit()
+        return jsonify(result)
+    except Error:
+        if connection is not None:
+            connection.rollback()
+        return fail("Could not save the itinerary schedule", 500)
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if connection is not None:
+            connection.close()
 
 @app.post("/api/trips/<int:trip_id>/itinerary")
 def add_itinerary_item(trip_id):
     d = data()
     day, activity = d.get("day_number"), str(d.get("activity", "")).strip()
-    if not isinstance(day, int) or day < 1 or not activity:
+    duration = d.get("duration_minutes")
+    sort_order = d.get("sort_order")
+    activity_time = d.get("activity_time")
+    notes = d.get("notes")
+    if not isinstance(day, int) or isinstance(day, bool) or day < 1 or not activity:
         return fail("positive integer day_number and activity are required")
+    if len(activity) > 255:
+        return fail("activity must be 255 characters or fewer")
+    if not valid_itinerary_duration(duration):
+        return fail("duration_minutes must be null or an integer between 1 and 1440")
+    if "sort_order" in d and not valid_itinerary_sort_order(sort_order):
+        return fail("sort_order must be a non-negative integer or null")
+    if activity_time is not None and (
+        not isinstance(activity_time, str) or len(activity_time) > 50
+    ):
+        return fail("activity_time must be null or text of at most 50 characters")
+    if notes is not None and not isinstance(notes, str):
+        return fail("notes must be null or text")
     try:
+        if sort_order is None:
+            next_order = query_one(
+                """SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order
+                   FROM itinerary WHERE trip_id=%s AND day_number=%s""",
+                (trip_id, day),
+            )
+            sort_order = next_order["next_order"] if next_order else 0
         item_id, _ = execute(
-            """INSERT INTO itinerary (trip_id,day_number,activity,activity_time,notes)
-               VALUES (%s,%s,%s,%s,%s)""",
-            (trip_id, day, activity, d.get("activity_time"), d.get("notes")))
-        return jsonify({"id": item_id, "trip_id": trip_id, **d}), 201
+            """INSERT INTO itinerary
+               (trip_id,day_number,activity,activity_time,duration_minutes,sort_order,notes)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            (trip_id, day, activity, activity_time, duration, sort_order, notes))
+        return jsonify(query_one("SELECT * FROM itinerary WHERE id=%s", (item_id,))), 201
     except IntegrityError:
         return fail("Trip does not exist", 404)
     except Error as exc:
@@ -424,13 +602,30 @@ def update_itinerary_item(item_id):
             return fail("Itinerary item not found", 404)
         day = d.get("day_number", old["day_number"])
         activity = str(d.get("activity", old["activity"])).strip()
-        if not isinstance(day, int) or day < 1 or not activity:
+        duration = d.get("duration_minutes", old.get("duration_minutes"))
+        sort_order = d.get("sort_order", old.get("sort_order"))
+        activity_time = d.get("activity_time", old["activity_time"])
+        notes = d.get("notes", old["notes"])
+        if not isinstance(day, int) or isinstance(day, bool) or day < 1 or not activity:
             return fail("day_number must be positive and activity cannot be empty")
+        if len(activity) > 255:
+            return fail("activity must be 255 characters or fewer")
+        if "duration_minutes" in d and not valid_itinerary_duration(duration):
+            return fail("duration_minutes must be null or an integer between 1 and 1440")
+        if "sort_order" in d and not valid_itinerary_sort_order(sort_order):
+            return fail("sort_order must be a non-negative integer or null")
+        if "activity_time" in d and activity_time is not None and (
+            not isinstance(activity_time, str) or len(activity_time) > 50
+        ):
+            return fail("activity_time must be null or text of at most 50 characters")
+        if "notes" in d and notes is not None and not isinstance(notes, str):
+            return fail("notes must be null or text")
         execute(
-            """UPDATE itinerary SET day_number=%s,activity=%s,activity_time=%s,notes=%s
+            """UPDATE itinerary
+               SET day_number=%s,activity=%s,activity_time=%s,
+                   duration_minutes=%s,sort_order=%s,notes=%s
                WHERE id=%s""",
-            (day, activity, d.get("activity_time", old["activity_time"]),
-             d.get("notes", old["notes"]), item_id))
+            (day, activity, activity_time, duration, sort_order, notes, item_id))
         return jsonify(query_one("SELECT * FROM itinerary WHERE id=%s", (item_id,)))
     except Error as exc:
         return fail(str(exc), 500)
@@ -452,6 +647,12 @@ def add_expense(trip_id):
     d = data()
     paid_by = d.get("paid_by")
     description = str(d.get("description", "Trip Expense")).strip()
+    if "expense_date" in d:
+        expense_date = parse_expense_date(d["expense_date"])
+        if expense_date is None:
+            return fail("expense_date must use YYYY-MM-DD format")
+    else:
+        expense_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
     if not isinstance(paid_by, int) or isinstance(paid_by, bool):
         return fail("integer paid_by is required")
@@ -484,8 +685,8 @@ def add_expense(trip_id):
             return fail("paid_by must be a member of this trip", 400)
 
         cur.execute(
-            "INSERT INTO expenses (trip_id, paid_by, amount, description) VALUES (%s,%s,%s,%s)",
-            (trip_id, paid_by, amount, description),
+            "INSERT INTO expenses (trip_id, paid_by, amount, description, expense_date) VALUES (%s,%s,%s,%s,%s)",
+            (trip_id, paid_by, amount, description, expense_date),
         )
         expense_id = cur.lastrowid
 
@@ -509,6 +710,7 @@ def add_expense(trip_id):
             "paid_by": paid_by,
             "amount": format(amount, ".2f"),
             "description": description,
+            "expense_date": expense_date.isoformat(),
             "split_count": len(split_rows),
             "message": "Expense added and split equally among trip members",
         }), 201
@@ -522,10 +724,12 @@ def add_expense(trip_id):
 @app.get("/api/trips/<int:trip_id>/expenses")
 def get_trip_expenses(trip_id):
     try:
-        return jsonify(query_all(
-            "SELECT id,trip_id,paid_by,amount,description,created_at FROM expenses WHERE trip_id=%s ORDER BY id DESC",
+        expenses = query_all(
+            "SELECT id,trip_id,paid_by,amount,description,expense_date,created_at "
+            "FROM expenses WHERE trip_id=%s ORDER BY id DESC",
             (trip_id,),
-        )), 200
+        )
+        return jsonify([serialize_expense(expense) for expense in expenses]), 200
     except Error as exc:
         return fail(str(exc), 500)
 
@@ -617,13 +821,13 @@ def update_expense(expense_id):
     cur = conn.cursor()
     try:
         cur.execute(
-            "SELECT id,trip_id,paid_by,amount,description FROM expenses WHERE id=%s",
+            "SELECT id,trip_id,paid_by,amount,description,expense_date FROM expenses WHERE id=%s",
             (expense_id,))
         old = cur.fetchone()
         if not old:
             return fail("Expense not found", 404)
 
-        old_id, trip_id, old_paid_by, old_amount, old_description = old
+        old_id, trip_id, old_paid_by, old_amount, old_description, old_expense_date = old
 
         cur.execute(
             "SELECT user_id FROM expense_splits WHERE expense_id=%s ORDER BY user_id",
@@ -639,6 +843,13 @@ def update_expense(expense_id):
         description = str(d.get("description", old_description)).strip()
         if not description or len(description) > 255:
             return fail("description must contain 1 to 255 characters", 400)
+
+        if "expense_date" in d:
+            expense_date = parse_expense_date(d["expense_date"])
+            if expense_date is None:
+                return fail("expense_date must use YYYY-MM-DD format", 400)
+        else:
+            expense_date = old_expense_date
 
         try:
             amount = Decimal(str(d.get("amount", old_amount)))
@@ -657,8 +868,8 @@ def update_expense(expense_id):
             split_rows.append((expense_id, user_id, Decimal(share_cents) / Decimal(100), 0))
 
         cur.execute(
-            "UPDATE expenses SET paid_by=%s,amount=%s,description=%s WHERE id=%s",
-            (paid_by, amount, description, expense_id))
+            "UPDATE expenses SET paid_by=%s,amount=%s,description=%s,expense_date=%s WHERE id=%s",
+            (paid_by, amount, description, expense_date, expense_id))
         cur.execute("DELETE FROM expense_splits WHERE expense_id=%s", (expense_id,))
         cur.executemany(
             """INSERT INTO expense_splits
@@ -672,6 +883,7 @@ def update_expense(expense_id):
             "paid_by": paid_by,
             "amount": format(amount, ".2f"),
             "description": description,
+            "expense_date": serialize_expense_date(expense_date),
             "split_count": len(split_rows),
         }), 200
     except Error as exc:

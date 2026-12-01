@@ -18,10 +18,24 @@
   --mint: #E8F1EA;
   --warning-bg: #FCEAE6;
   --warning-text: #A85246;
+  --font-overline: .75rem;
+  --font-caption: .8125rem;
+  --font-small: .875rem;
+  --font-control: .9375rem;
+  --font-body: 1rem;
+  --font-body-large: 1.0625rem;
+  --font-title-small: 1.125rem;
+  --font-title-medium: 1.5rem;
+  --font-title-large: 2rem;
+  --font-heading: clamp(1.5rem, 3vw, 1.875rem);
+  --font-display: clamp(1.875rem, 4vw, 2.5rem);
+  --font-hero: clamp(2.125rem, 5vw, 3.5rem);
+  --font-planner-title: clamp(2rem, 3.8vw, 3rem);
+  --font-auth-title: clamp(2rem, 9vw, 2.75rem);
 }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
-body { margin: 0; min-width: 320px; min-height: 100vh; background: var(--background); }
+body { margin: 0; min-width: 320px; min-height: 100vh; background: var(--background); font-size: 1.0625rem; line-height: 1.5; }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .7; }

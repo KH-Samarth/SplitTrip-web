@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS itinerary (
     day_number INT NOT NULL,
     activity VARCHAR(255) NOT NULL,
     activity_time VARCHAR(50),
+    duration_minutes INT NULL,
+    sort_order INT NULL,
     notes TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (trip_id) REFERENCES trips(id) ON DELETE CASCADE
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS expenses (
     paid_by INT NOT NULL,
     amount DECIMAL(10,2) NOT NULL,
     description VARCHAR(255) NOT NULL,
+    expense_date DATE NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (trip_id) REFERENCES trips(id) ON DELETE CASCADE,
     FOREIGN KEY (paid_by) REFERENCES users(id) ON DELETE RESTRICT

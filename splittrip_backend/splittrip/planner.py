@@ -1,10 +1,45 @@
 """Deterministic itinerary optimizer used after AI place discovery.
 
 AI supplies candidate places and approximate metadata. This module selects and
-schedules them under budget/time constraints using 0/1 knapsack, K-means and
-nearest-neighbour route ordering. Coordinates and costs remain estimates.
+schedules them under budget and daily workload constraints using geographic
+grouping and nearest-neighbour route ordering. Coordinates and costs remain estimates.
 """
 import math
+import re
+import unicodedata
+
+MAX_CROSS_CLUSTER_DISTANCE_KM = 25.0
+# Estimated travel between attractions when either location is incomplete.
+UNKNOWN_LOCATION_TRAVEL_MINUTES = 30
+SEMANTIC_DUPLICATE_RADIUS_KM = 1.0
+
+_REGIONAL_DESTINATION_SCOPES = ({
+    "required_terms": frozenset({"east", "west", "godavari"}),
+    "excluded_name_terms": ("tirupati", "tirumala"),
+    # Approximate local catchments, including Vijayawada as explicitly requested.
+    "centers": (
+        (17.0005, 81.8040, 55),  # Rajamahendravaram
+        (16.9891, 82.2475, 55),  # Kakinada
+        (16.5787, 82.0061, 45),  # Amalapuram
+        (16.7107, 81.0952, 50),  # Eluru
+        (16.5449, 81.5212, 45),  # Bhimavaram
+        (16.4333, 81.7000, 40),  # Narsapur
+        (16.8140, 81.5260, 40),  # Tadepalligudem
+        (16.5062, 80.6480, 40),  # Vijayawada
+    ),
+},)
+
+_DUPLICATE_ACTIVITY_SUFFIXES = (
+    "sunset walk",
+    "sunrise walk",
+    "sunset stroll",
+    "sunrise stroll",
+)
+_GENERIC_CATEGORIES = {"", "other", "sightseeing", "attraction"}
+_DESCRIPTION_STOP_WORDS = {
+    "a", "an", "and", "at", "for", "from", "in", "is", "its", "of",
+    "the", "to", "with", "visit", "known",
+}
 
 
 def _haversine_km(a, b):
@@ -20,17 +55,184 @@ def _haversine_km(a, b):
     return 2 * radius * math.asin(min(1.0, math.sqrt(h)))
 
 
-def _clean_candidates(candidates):
+def _has_coordinates(place):
+    return place.get("latitude") is not None and place.get("longitude") is not None
+
+
+def _normalized_words(value):
+    normalized = unicodedata.normalize("NFKD", str(value).casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _destination_scope(destination):
+    destination_terms = set(_normalized_words(destination).split())
+    for scope in _REGIONAL_DESTINATION_SCOPES:
+        if scope["required_terms"].issubset(destination_terms):
+            return scope
+    return None
+
+
+def _candidate_in_scope(place, scope):
+    if scope is None:
+        return True
+
+    name = _normalized_words(place["name"])
+    if any(term in name.split() for term in scope["excluded_name_terms"]):
+        return False
+
+    if not _has_coordinates(place):
+        return True
+
+    return any(
+        _haversine_km(
+            place,
+            {"latitude": latitude, "longitude": longitude},
+        ) <= radius_km
+        for latitude, longitude, radius_km in scope["centers"]
+    )
+
+
+def _name_signatures(name):
+    normalized = _normalized_words(name)
+    signatures = {normalized} if normalized else set()
+
+    parenthetical = re.search(r"\(([^()]*)\)\s*$", str(name))
+    if parenthetical:
+        base = _normalized_words(str(name)[:parenthetical.start()])
+        alias = _normalized_words(parenthetical.group(1))
+        base_tokens = set(base.split())
+        alias_tokens = set(alias.split())
+        shared_tokens = base_tokens & alias_tokens
+        if len(shared_tokens) >= 2 and len(shared_tokens) / max(
+            len(base_tokens), len(alias_tokens), 1
+        ) >= 0.5:
+            signatures.add(base)
+
+    for signature in tuple(signatures):
+        for suffix in _DUPLICATE_ACTIVITY_SUFFIXES:
+            if signature.endswith(" " + suffix):
+                signatures.add(signature[:-len(suffix)].strip())
+    return {signature for signature in signatures if signature}
+
+
+def _candidate_names_match(first, second):
+    first_signatures = _name_signatures(first["name"])
+    second_signatures = _name_signatures(second["name"])
+    if first_signatures & second_signatures:
+        return True, True
+
+    for first_name in first_signatures:
+        first_tokens = set(first_name.split())
+        for second_name in second_signatures:
+            second_tokens = set(second_name.split())
+            overlap = first_tokens & second_tokens
+            union = first_tokens | second_tokens
+            if len(overlap) >= 2 and len(overlap) / len(union) >= 0.85:
+                return True, False
+    return False, False
+
+
+def _descriptions_match(first, second):
+    first_tokens = {
+        token for token in _normalized_words(first["description"]).split()
+        if token not in _DESCRIPTION_STOP_WORDS
+    }
+    second_tokens = {
+        token for token in _normalized_words(second["description"]).split()
+        if token not in _DESCRIPTION_STOP_WORDS
+    }
+    overlap = first_tokens & second_tokens
+    union = first_tokens | second_tokens
+    return len(overlap) >= 3 and bool(union) and len(overlap) / len(union) >= 0.5
+
+
+def _categories_compatible(first, second):
+    first_category = _normalized_words(first["category"])
+    second_category = _normalized_words(second["category"])
+    return (
+        first_category == second_category
+        or first_category in _GENERIC_CATEGORIES
+        or second_category in _GENERIC_CATEGORIES
+    )
+
+
+def _are_duplicate_candidates(first, second):
+    names_match, exact_variant_match = _candidate_names_match(first, second)
+    if not names_match or not _categories_compatible(first, second):
+        return False
+
+    if _has_coordinates(first) and _has_coordinates(second):
+        distance = _haversine_km(first, second)
+        return distance is not None and distance <= SEMANTIC_DUPLICATE_RADIUS_KM
+
+    if exact_variant_match:
+        first_name = _normalized_words(first["name"])
+        second_name = _normalized_words(second["name"])
+        if first_name == second_name:
+            return True
+        return _descriptions_match(first, second)
+    return _descriptions_match(first, second)
+
+
+def _cluster_spread(places):
+    located = [place for place in places if _has_coordinates(place)]
+    if len(located) < 2:
+        return 0.0
+    center_lat = sum(place["latitude"] for place in located) / len(located)
+    center_lon = sum(place["longitude"] for place in located) / len(located)
+    return sum(
+        (place["latitude"] - center_lat) ** 2 + (place["longitude"] - center_lon) ** 2
+        for place in located
+    )
+
+
+def _repair_empty_clusters(clusters):
+    """Split the least-cohesive candidate from a populated cluster into each empty one."""
+    for target_index, target in enumerate(clusters):
+        if target:
+            continue
+        moves = []
+        for source_index, source in enumerate(clusters):
+            if source_index == target_index or len(source) < 2:
+                continue
+            current_spread = _cluster_spread(source)
+            for place in source:
+                remaining = [item for item in source if item is not place]
+                spread_change = _cluster_spread(remaining) - current_spread
+                score = place["preference_score"] * 0.7 + place["quality_score"] * 0.3
+                moves.append((
+                    spread_change,
+                    -len(source),
+                    score,
+                    place["_index"],
+                    source_index,
+                    place,
+                ))
+        if moves:
+            _, _, _, _, source_index, place = min(moves)
+            clusters[source_index].remove(place)
+            target.append(place)
+
+
+def _near_existing_route(candidate, route_places):
+    if not route_places or not _has_coordinates(candidate):
+        return False
+    if any(not _has_coordinates(place) for place in route_places):
+        return False
+    distances = [_haversine_km(candidate, place) for place in route_places]
+    return min(distances) <= MAX_CROSS_CLUSTER_DISTANCE_KM
+
+
+def _clean_candidates(candidates, destination=None):
     clean = []
-    seen = set()
+    scope = _destination_scope(destination)
     for index, item in enumerate(candidates):
         if not isinstance(item, dict):
             continue
         name = str(item.get("name", "")).strip()[:255]
-        key = name.casefold()
-        if not name or key in seen:
+        if not name:
             continue
-        seen.add(key)
         try:
             cost = max(0, int(float(item.get("estimated_cost_inr", 500))))
             duration = max(30, min(360, int(float(item.get("duration_minutes", 90)))))
@@ -44,7 +246,7 @@ def _clean_candidates(candidates):
                 lon = None
         except (TypeError, ValueError, OverflowError):
             continue
-        clean.append({
+        candidate = {
             "name": name,
             "category": str(item.get("category", "sightseeing"))[:80],
             "description": str(item.get("description", "")).strip()[:700],
@@ -56,57 +258,21 @@ def _clean_candidates(candidates):
             "longitude": lon,
             "source_note": str(item.get("source_note", "")).strip()[:300],
             "_index": index,
-        })
+        }
+        if not _candidate_in_scope(candidate, scope):
+            continue
+        if any(_are_duplicate_candidates(candidate, previous) for previous in clean):
+            continue
+        clean.append(candidate)
     return clean
-
-
-def _knapsack_select(places, budget_inr, total_minutes):
-    """2-constraint 0/1 knapsack; ₹500 budget buckets and 30-min time slots."""
-    if not places:
-        return []
-    max_cost = sum(p["estimated_cost_inr"] for p in places)
-    budget_limit = max_cost if budget_inr is None else max(0, int(budget_inr))
-    if budget_limit <= 0:
-        # A zero budget means only explicitly free places can be selected.
-        budget_limit = 0
-    bucket_rupees = max(1, math.ceil(max(1, budget_limit) / 400))
-    budget_slots = min(400, budget_limit // bucket_rupees) if budget_limit else 0
-    time_slots = max(1, min(448, int(total_minutes) // 30))
-    width = time_slots + 1
-    dp = [[0.0] * width for _ in range(budget_slots + 1)]
-    decisions = []
-
-    for place in places:
-        cost_slots = math.ceil(place["estimated_cost_inr"] / bucket_rupees) if place["estimated_cost_inr"] else 0
-        time_cost = max(1, math.ceil(place["duration_minutes"] / 30))
-        score = place["preference_score"] * 0.7 + place["quality_score"] * 0.3
-        take = bytearray((budget_slots + 1) * width)
-        if cost_slots <= budget_slots and time_cost <= time_slots:
-            for b in range(budget_slots, cost_slots - 1, -1):
-                row, previous = dp[b], dp[b - cost_slots]
-                for t in range(time_slots, time_cost - 1, -1):
-                    candidate = previous[t - time_cost] + score
-                    if candidate > row[t] + 1e-9:
-                        row[t] = candidate
-                        take[b * width + t] = 1
-        decisions.append((take, cost_slots, time_cost))
-
-    b, t = budget_slots, time_slots
-    chosen = []
-    for index in range(len(places) - 1, -1, -1):
-        take, cost_slots, time_cost = decisions[index]
-        if take[b * width + t]:
-            chosen.append(places[index])
-            b -= cost_slots
-            t -= time_cost
-    chosen.reverse()
-    return chosen
 
 
 def _kmeans_days(places, day_count, grouping_preference="proximity"):
     """Small deterministic K-means implementation over available coordinates."""
     clusters = [[] for _ in range(day_count)]
-    if grouping_preference == "interests":
+    located = [p for p in places if _has_coordinates(p)]
+    unlocated = [p for p in places if not _has_coordinates(p)]
+    if not located and grouping_preference == "interests":
         # Keep similar categories together, assigning each category group to the lightest day.
         categories = {}
         for place in places:
@@ -114,13 +280,13 @@ def _kmeans_days(places, day_count, grouping_preference="proximity"):
         for category_places in sorted(categories.values(), key=len, reverse=True):
             target = min(range(day_count), key=lambda c: sum(x["duration_minutes"] for x in clusters[c]))
             clusters[target].extend(category_places)
+        _repair_empty_clusters(clusters)
         return clusters
-    located = [p for p in places if p["latitude"] is not None and p["longitude"] is not None]
-    unlocated = [p for p in places if p not in located]
     if not located:
         ordered = sorted(places, key=lambda p: p["preference_score"], reverse=True)
         for i, place in enumerate(ordered):
             clusters[i % day_count].append(place)
+        _repair_empty_clusters(clusters)
         return clusters
 
     # Farthest-first initial centroids avoids random output between requests.
@@ -164,7 +330,9 @@ def _kmeans_days(places, day_count, grouping_preference="proximity"):
     for place, label in zip(located, assignments):
         clusters[label].append(place)
 
-    # Assign places without coordinates to the currently lightest day.
+    _repair_empty_clusters(clusters)
+
+    # Keep unlocated candidates separate whenever an empty day cluster is available.
     for place in sorted(unlocated, key=lambda p: p["preference_score"], reverse=True):
         target = min(range(day_count), key=lambda c: sum(x["duration_minutes"] for x in clusters[c]))
         clusters[target].append(place)
@@ -196,7 +364,10 @@ def _nearest_neighbour_order(places):
         if known:
             next_place = min(known, key=lambda pair: pair[0])[1]
         else:
-            next_place = max(remaining, key=lambda p: p["preference_score"])
+            next_place = max(
+                remaining,
+                key=lambda p: (p["preference_score"], -p["_index"]),
+            )
         ordered.append(next_place)
         remaining.remove(next_place)
         current = next_place
@@ -221,52 +392,204 @@ def _nearest_neighbour_order(places):
     return ordered
 
 
+def _schedule_day(places, workload_limit_minutes):
+    """Build a feasible timeline; meal windows do not count as workload."""
+    day_start = 9 * 60
+    day_end = 21 * 60
+    lunch = (12 * 60 + 30, 13 * 60 + 30)
+    dinner = (19 * 60, 20 * 60)
+    ordered = _nearest_neighbour_order(places)
+    entries = []
+    workload = 0
+    clock = day_start
+    previous = None
+
+    for place in ordered:
+        distance = _haversine_km(previous, place) if previous else None
+        if previous is None:
+            travel_minutes = 0
+        elif distance is None:
+            travel_minutes = UNKNOWN_LOCATION_TRAVEL_MINUTES
+        else:
+            travel_minutes = int(distance / 25 * 60) + 15
+        transition_minutes = 15 if previous else 0
+        workload += transition_minutes + travel_minutes + place["duration_minutes"]
+        if workload > workload_limit_minutes:
+            return None
+
+        transit_start = clock
+        transit_duration = transition_minutes + travel_minutes
+        for meal_start, meal_end in (lunch, dinner):
+            transit_end = transit_start + transit_duration
+            if transit_start < meal_end and transit_end > meal_start:
+                transit_start = meal_end
+        start = transit_start + transit_duration
+        end = start + place["duration_minutes"]
+        for meal_start, meal_end in (lunch, dinner):
+            if start < meal_end and end > meal_start:
+                start = meal_end
+                end = start + place["duration_minutes"]
+        if end > day_end:
+            return None
+
+        time_text = f"{start // 60:02d}:{start % 60:02d}"
+        details = place["description"]
+        cost_text = f"Estimated entry/activity cost: ₹{place['estimated_cost_inr']:,} per person."
+        notes = " ".join(part for part in [
+            details,
+            cost_text,
+            place["source_note"],
+            f"Estimated visit duration: {place['duration_minutes']} minutes.",
+        ] if part)
+        if distance is not None:
+            notes += f" Approx. {distance:.1f} km from the previous stop; travel time is a rough estimate."
+        entries.append({
+            "_start": start,
+            "_end": end,
+            "time": time_text,
+            "activity": place["name"],
+            "duration_minutes": place["duration_minutes"],
+            "notes": notes[:2000],
+        })
+        clock = end
+        previous = place
+
+    if entries:
+        first_start = min(entry["_start"] for entry in entries)
+        last_end = max(entry["_end"] for entry in entries)
+        if first_start < lunch[1] and last_end >= lunch[0]:
+            entries.append({
+                "_start": lunch[0],
+                "_end": lunch[1],
+                "time": "12:30",
+                "activity": "Lunch break",
+                "duration_minutes": lunch[1] - lunch[0],
+                "notes": "Reserved meal break; meal costs are not included in attraction estimates.",
+            })
+        if first_start < dinner[1] and last_end >= dinner[0]:
+            entries.append({
+                "_start": dinner[0],
+                "_end": dinner[1],
+                "time": "19:00",
+                "activity": "Dinner break",
+                "duration_minutes": dinner[1] - dinner[0],
+                "notes": "Reserved meal break; meal costs are not included in attraction estimates.",
+            })
+
+    entries.sort(key=lambda entry: (entry["_start"], entry["_end"]))
+    for sort_order, entry in enumerate(entries):
+        entry["sort_order"] = sort_order
+        del entry["_start"]
+        del entry["_end"]
+    return {
+        "ordered": ordered,
+        "activities": entries,
+        "workload_minutes": workload,
+    }
+
+
 def optimize_itinerary(destination, days, candidates, budget_inr=None, schedule_type="balanced", grouping_preference="proximity"):
-    places = _clean_candidates(candidates)
+    places = _clean_candidates(candidates, destination=destination)
     if not places:
         raise ValueError("The planner could not find usable attraction candidates. Try another destination or preferences.")
 
     schedule_hours = {"relaxed": 6, "balanced": 8, "packed": 10}.get(schedule_type, 8)
-    total_minutes = days * schedule_hours * 60
-    selected = _knapsack_select(places, budget_inr, total_minutes)
+    workload_limit_minutes = schedule_hours * 60
+    budget_limit = math.inf if budget_inr is None else max(0, int(budget_inr))
+    clusters = _kmeans_days(places, days, grouping_preference)
+    preferred_by_day = [
+        {place["_index"] for place in cluster}
+        for cluster in clusters
+    ]
+    selected_by_day = [[] for _ in range(days)]
+    schedules = [None for _ in range(days)]
+    remaining = {place["_index"]: place for place in places}
+    selected_cost = 0
+
+    def candidate_schedule(day_index, place):
+        if selected_cost + place["estimated_cost_inr"] > budget_limit:
+            return None
+        current = selected_by_day[day_index]
+        if current and (
+            not _has_coordinates(place)
+            or any(not _has_coordinates(item) for item in current)
+        ):
+            return None
+        return _schedule_day(current + [place], workload_limit_minutes)
+
+    def candidate_score(day_index, place):
+        day_categories = {
+            item["category"].casefold()
+            for item in selected_by_day[day_index]
+        }
+        category_mismatch = (
+            grouping_preference == "interests"
+            and bool(day_categories)
+            and place["category"].casefold() not in day_categories
+        )
+        return (
+            -(place["preference_score"] * 0.7 + place["quality_score"] * 0.3),
+            category_mismatch,
+            place["duration_minutes"],
+            place["_index"],
+        )
+
+    while remaining:
+        made_progress = False
+        for day_index in range(days):
+            preferred = sorted(
+                (
+                    place for place in remaining.values()
+                    if place["_index"] in preferred_by_day[day_index]
+                ),
+                key=lambda place: candidate_score(day_index, place),
+            )
+            chosen = None
+            for place in preferred:
+                schedule = candidate_schedule(day_index, place)
+                if schedule is not None:
+                    chosen = (place, schedule)
+                    break
+
+            if chosen is None and selected_by_day[day_index]:
+                fallback = sorted(
+                    (
+                        place for place in remaining.values()
+                        if place["_index"] not in preferred_by_day[day_index]
+                        and _near_existing_route(place, selected_by_day[day_index])
+                    ),
+                    key=lambda place: candidate_score(day_index, place),
+                )
+                for place in fallback:
+                    schedule = candidate_schedule(day_index, place)
+                    if schedule is not None:
+                        chosen = (place, schedule)
+                        break
+
+            if chosen is not None:
+                place, schedule = chosen
+                selected_by_day[day_index].append(place)
+                schedules[day_index] = schedule
+                selected_cost += place["estimated_cost_inr"]
+                del remaining[place["_index"]]
+                made_progress = True
+
+        if not made_progress:
+            break
+
+    selected = [place for day_places in selected_by_day for place in day_places]
     if not selected:
         raise ValueError("No attractions fit the selected budget and trip duration. Increase the budget or duration.")
 
-    clusters = _kmeans_days(selected, days, grouping_preference)
     output_days = []
-    for day_number, cluster in enumerate(clusters, start=1):
-        ordered = _nearest_neighbour_order(cluster)
-        activities = []
-        clock_minutes = 9 * 60
-        day_end_minutes = 9 * 60 + schedule_hours * 60
-        previous = None
-        for place in ordered:
-            distance = _haversine_km(previous, place) if previous else None
-            travel_minutes = int(distance / 25 * 60) + 15 if distance is not None else 0
-            if distance is not None:
-                clock_minutes += travel_minutes
-            start = clock_minutes
-            end = start + place["duration_minutes"]
-            if end > day_end_minutes:
-                # Keep the day within the intended 9 AM–6 PM window.
-                continue
-            time_text = f"{start // 60:02d}:{start % 60:02d}"
-            details = place["description"]
-            cost_text = f"Estimated entry/activity cost: ₹{place['estimated_cost_inr']:,} per person."
-            notes = " ".join(part for part in [details, cost_text, place["source_note"],
-                                               f"Estimated visit duration: {place['duration_minutes']} minutes."] if part)
-            if distance is not None:
-                notes += f" Approx. {distance:.1f} km from the previous stop; travel time is a rough estimate."
-            activities.append({
-                "time": time_text,
-                "activity": place["name"],
-                "notes": notes[:2000],
-            })
-            clock_minutes = end + 15
-            previous = place
+    for day_number, schedule in enumerate(schedules, start=1):
+        activities = schedule["activities"] if schedule else []
         output_days.append({
             "day_number": day_number,
-            "theme": f"Day {day_number}: {ordered[0]['category'].title() if ordered else 'Explore'}",
+            "theme": (
+                f"Day {day_number}: {schedule['ordered'][0]['category'].title()}"
+                if schedule else f"Day {day_number}: Explore"
+            ),
             "activities": activities or [{
                 "time": "09:00",
                 "activity": "Flexible exploration and rest",
@@ -288,7 +611,13 @@ def optimize_itinerary(destination, days, candidates, budget_inr=None, schedule_
             "candidate_count": len(places),
             "selected_count": len(selected),
             "estimated_attraction_cost_inr": selected_cost,
-            "algorithms": ["0/1 Knapsack", "K-Means clustering" if grouping_preference != "interests" else "Category-based grouping", "Nearest Neighbour + 2-opt route improvement"],
+            "algorithms": [
+                "Score-ranked daily workload allocation",
+                "Geographic K-Means clustering" if any(_has_coordinates(place) for place in places)
+                else "Category-based grouping" if grouping_preference == "interests"
+                else "Score-balanced grouping",
+                "Nearest Neighbour + 2-opt route improvement",
+            ],
             "schedule_type": schedule_type, "grouping_preference": grouping_preference,
         },
     }
