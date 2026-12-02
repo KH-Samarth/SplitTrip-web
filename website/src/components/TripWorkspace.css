@@ -42,6 +42,26 @@
 .member-card>div { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .member-card strong { overflow: hidden; font-size: var(--font-control); text-overflow: ellipsis; white-space: nowrap; }
 .member-card>div span { overflow: hidden; color: var(--muted); font-size: var(--font-caption); text-overflow: ellipsis; white-space: nowrap; }
+.member-invite-form { max-width: 630px; margin: 24px 0 28px; padding: 17px; border: 1px solid #E9E3D8; border-radius: 12px; background: #F8F5EC; }
+.member-invite-form label { display: block; margin-bottom: 8px; color: var(--ink); font-size: var(--font-control); font-weight: 700; }
+.member-invite-form>div { display: flex; gap: 9px; }
+.member-invite-form input { width: 100%; min-width: 0; border: 1px solid #E6E0D6; border-radius: 9px; padding: 10px 12px; outline: none; background: white; color: var(--ink); font-size: var(--font-body); }
+.member-invite-form input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px #68A9A41F; }
+.member-invite-form .primary-btn { width: auto; flex: 0 0 auto; padding: 10px 13px; }
+.member-invite-form .primary-btn:disabled { cursor: wait; opacity: .65; }
+.member-list-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 22px 0 12px; }
+.member-list-heading h3 { margin: 0; font-family: Georgia,serif; font-size: var(--font-title-small); font-weight: 500; }
+.member-list-heading>span { color: var(--muted); font-size: var(--font-caption); }
+.member-action-btn { flex: 0 0 auto; margin-left: auto; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--muted); font-size: var(--font-caption); font-weight: 700; cursor: pointer; }
+.member-action-btn:hover:not(:disabled) { border-color: #D99A7B; background: #FBF3E6; color: var(--coral-dark); }
+.member-action-btn:disabled { cursor: wait; opacity: .6; }
+.pending-invitations { margin-top: 26px; }
+.invitation-list { display: grid; max-width: 630px; gap: 9px; }
+.invitation-card { display: flex; align-items: center; gap: 12px; padding: 13px 15px; border: 1px solid var(--line); border-radius: 11px; background: #FFFEFA; }
+.invitation-card>div { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.invitation-card strong { overflow: hidden; font-size: var(--font-control); text-overflow: ellipsis; white-space: nowrap; }
+.invitation-card span,.invitation-empty { color: var(--muted); font-size: var(--font-caption); }
+.invitation-empty { margin: 0; }
 .workspace-state { display: flex; justify-content: center; align-items: center; gap: 10px; min-height: 230px; color: var(--muted); font-size: var(--font-control); }
 .workspace-error { margin: 12px 0; }
 .workspace-footer { width: min(1120px,calc(100% - 48px)); display: flex; align-items: center; gap: 18px; margin: 0 auto; padding: 19px 0 24px; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--font-caption); }
@@ -52,6 +72,7 @@
   .workspace-user { gap: 6px; }
   .workspace-user .avatar { width: 28px; height: 28px; }
   .workspace-user .user-name { display: none; }
+  .workspace-user .received-invitations-toggle { padding: 7px 8px; font-size: var(--font-caption); }
   .workspace-main { width: calc(100% - 28px); padding-top: 14px; }
   .workspace-cover { min-height: 200px; padding: 25px 20px; border-radius: 15px; }
   .workspace-cover-copy { width: 94%; }
@@ -66,6 +87,9 @@
   .workspace-meta-grid article { min-height: 68px; padding: 10px; }
   .overview-note { align-items: flex-start; padding: 13px; }
   .members-grid { grid-template-columns: 1fr; }
+  .member-invite-form>div { align-items: stretch; flex-direction: column; }
+  .member-invite-form .primary-btn { width: 100%; }
+  .invitation-card { align-items: flex-start; }
   .workspace-footer { width: calc(100% - 28px); gap: 10px; font-size: var(--font-caption); }
   .workspace-footer .footer-year { font-size: var(--font-overline); }
 }

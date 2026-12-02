@@ -1,8 +1,11 @@
 import os
+import secrets
+import unicodedata
 from datetime import date, datetime, timedelta
+from functools import wraps
 from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request, session
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 from mysql.connector import IntegrityError, Error
@@ -15,7 +18,38 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
-CORS(app, resources={r"/api/*": {"origins": os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")}})
+production = (os.getenv("APP_ENV") or os.getenv("FLASK_ENV", "")).lower() == "production"
+secret_key = os.getenv("SECRET_KEY")
+if not secret_key:
+    if production:
+        raise RuntimeError("SECRET_KEY must be configured in production")
+    secret_key = secrets.token_urlsafe(32)
+app.config.update(
+    SECRET_KEY=secret_key,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=(
+        production or os.getenv("SESSION_COOKIE_SECURE", "false").lower() == "true"
+    ),
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
+SUPPORTED_CURRENCIES = {"INR", "USD", "EUR", "GBP"}
+
+CORS(
+    app,
+    resources={
+        r"/api/*": {
+            "origins": [
+                origin.strip()
+                for origin in os.getenv(
+                    "CORS_ORIGINS",
+                    "http://localhost:5173,http://127.0.0.1:5173",
+                ).split(",")
+            ],
+            "supports_credentials": True,
+        }
+    },
+)
 
 def data():
     return request.get_json(silent=True) or {}
@@ -66,6 +100,75 @@ def execute(sql, params=()):
     finally:
         cur.close()
         conn.close()
+
+
+def require_auth(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user_id = session.get("user_id")
+        if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id < 1:
+            return fail("Authentication required", 401)
+        g.user_id = user_id
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def trip_access_error(trip_id, owner_only=False):
+    trip = query_one("SELECT id,created_by FROM trips WHERE id=%s", (trip_id,))
+    if not trip:
+        return fail("Trip not found", 404)
+    if owner_only:
+        if trip["created_by"] != g.user_id:
+            return fail("Trip owner access required", 403)
+        return None
+    if (
+        trip["created_by"] != g.user_id
+        and not query_one(
+            "SELECT 1 AS is_member FROM trip_members WHERE trip_id=%s AND user_id=%s",
+            (trip_id, g.user_id),
+        )
+    ):
+        return fail("Trip membership required", 403)
+    return None
+
+
+def require_trip_access(owner_only=False):
+    def decorate(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            error = trip_access_error(kwargs["trip_id"], owner_only=owner_only)
+            if error:
+                return error
+            return view(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
+def resource_access_error(table, resource_id):
+    resource = query_one(
+        f"SELECT trip_id FROM {table} WHERE id=%s", (resource_id,)
+    )
+    if not resource:
+        return fail("Resource not found", 404)
+    return trip_access_error(resource["trip_id"])
+
+
+def require_resource_access(table, resource_arg):
+    def decorate(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            error = resource_access_error(table, kwargs[resource_arg])
+            if error:
+                return error
+            return view(*args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
 
 @app.get("/health")
 def health():
@@ -152,13 +255,55 @@ def serialize_expense(row):
     return item
 
 
+def normalize_username(value):
+    return unicodedata.normalize("NFC", value.strip())
+
+
+def valid_username(value):
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 100
+        and any(character.isalnum() for character in value)
+        and not any(unicodedata.category(character).startswith("C") for character in value)
+    )
+
+
+def valid_email(value):
+    if not isinstance(value, str) or len(value) > 255 or any(character.isspace() for character in value):
+        return False
+    local, separator, domain = value.partition("@")
+    if not separator or "@" in domain or not local or len(local) > 64:
+        return False
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return False
+    if not all(
+        character.isalnum() or character in "!#$%&'*+-/=?^_`{|}~."
+        for character in local
+    ):
+        return False
+    labels = domain.split(".")
+    return (
+        len(domain) <= 253
+        and len(labels) >= 2
+        and all(
+            label
+            and len(label) <= 63
+            and label[0].isalnum()
+            and label[-1].isalnum()
+            and all(character.isalnum() or character == "-" for character in label)
+            for label in labels
+        )
+    )
+
+
 # HYBRID AI + ALGORITHM TRIP GENERATION
 @app.post("/api/ai/generate")
+@require_auth
 def generate_ai_trip():
     d = data()
     destination = str(d.get("destination", "")).strip()
     days = d.get("days")
-    created_by = d.get("created_by")
+    created_by = g.user_id
     budget = d.get("budget")
     preferences = str(d.get("preferences", "")).strip()
     start_date_text = str(d.get("start_date", "")).strip()
@@ -173,8 +318,6 @@ def generate_ai_trip():
         return fail("destination is required and must be 120 characters or fewer")
     if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 14:
         return fail("days must be an integer between 1 and 14")
-    if not isinstance(created_by, int) or isinstance(created_by, bool):
-        return fail("Please sign in before generating and saving a trip")
     if not isinstance(traveller_count, int) or isinstance(traveller_count, bool) or not 1 <= traveller_count <= 30:
         return fail("traveller_count must be between 1 and 30")
     try:
@@ -278,24 +421,90 @@ def generate_ai_trip():
 
 
 # USER MANAGEMENT
+@app.get("/api/users/username-availability")
+def username_availability():
+    username = request.args.get("username")
+    if username is None:
+        return fail("username is required")
+    username = normalize_username(username)
+    if not valid_username(username):
+        return fail("username must be 1 to 100 characters and include a letter or number")
+
+    user_id = session.get("user_id")
+    has_authenticated_user = (
+        isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0
+    )
+    try:
+        if has_authenticated_user:
+            existing = query_one(
+                "SELECT id FROM users WHERE username=%s AND id<>%s LIMIT 1",
+                (username, user_id),
+            )
+        else:
+            existing = query_one(
+                "SELECT id FROM users WHERE username=%s LIMIT 1",
+                (username,),
+            )
+        return jsonify({"available": existing is None})
+    except Error as exc:
+        return fail(str(exc), 500)
+
+
 @app.post("/api/users")
 def register_user():
     d = data()
-    username = str(d.get("username", "")).strip()
-    email = str(d.get("email", "")).strip().lower()
-    password = str(d.get("password", ""))
-    if not username or not email or not password:
-        return fail("username, email and password are required")
+    if not isinstance(d, dict):
+        return fail("Request body must be a JSON object")
+    username = d.get("username")
+    full_name = d.get("full_name")
+    email = d.get("email")
+    password = d.get("password")
+    confirm_password = d.get("confirm_password")
+    if not all(isinstance(value, str) for value in (username, full_name, email, password, confirm_password)):
+        return fail("full_name, username, email, password and confirmation are required")
+    username = normalize_username(username)
+    full_name = full_name.strip()
+    email = email.strip().lower()
+    if (
+        not full_name
+        or len(full_name) > 150
+        or any(unicodedata.category(character).startswith("C") for character in full_name)
+    ):
+        return fail("full_name must contain between 1 and 150 characters")
+    if not valid_username(username):
+        return fail("username must be 1 to 100 characters and include a letter or number")
+    if not valid_email(email):
+        return fail("email must be a valid email address")
+    if not password or not confirm_password:
+        return fail("password and confirmation are required")
     if len(password) < 8:
         return fail("password must be at least 8 characters")
+    if password != confirm_password:
+        return fail("Password confirmation does not match")
     try:
+        if query_one(
+            "SELECT id FROM users WHERE username=%s LIMIT 1",
+            (username,),
+        ):
+            return fail("That username is already in use", 409)
+        if query_one(
+            "SELECT id FROM users WHERE email=%s LIMIT 1",
+            (email,),
+        ):
+            return fail("That email is already registered", 409)
         user_id, _ = execute(
-            "INSERT INTO users (username,email,password_hash) VALUES (%s,%s,%s)",
-            (username, email, generate_password_hash(password))
+            """INSERT INTO users (username,full_name,email,password_hash)
+               VALUES (%s,%s,%s,%s)""",
+            (username, full_name, email, generate_password_hash(password)),
         )
-        return jsonify({"id": user_id, "username": username, "email": email}), 201
+        session.clear()
+        session["user_id"] = user_id
+        session.permanent = True
+        return jsonify(
+            {"id": user_id, "username": username, "full_name": full_name, "email": email}
+        ), 201
     except IntegrityError:
-        return fail("That email is already registered", 409)
+        return fail("That username or email is already in use", 409)
     except Error as exc:
         return fail(str(exc), 500)
 
@@ -306,15 +515,155 @@ def login():
     if not email or not password:
         return fail("email and password are required")
     try:
-        user = query_one("SELECT * FROM users WHERE email=%s", (email,))
+        user = query_one(
+            "SELECT id,username,email,password_hash FROM users WHERE LOWER(email)=%s",
+            (email,),
+        )
         if not user or not check_password_hash(user["password_hash"], password):
             return fail("Invalid email or password", 401)
+        session.clear()
+        session["user_id"] = user["id"]
+        session.permanent = True
         return jsonify({"id": user["id"], "username": user["username"], "email": user["email"]})
     except Error as exc:
         return fail(str(exc), 500)
 
+@app.get("/api/users/me")
+@require_auth
+def current_user():
+    try:
+        user = query_one(
+            """SELECT id,username,email,full_name,preferred_currency
+               FROM users WHERE id=%s""",
+            (g.user_id,),
+        )
+        if not user:
+            session.clear()
+            return fail("Authentication required", 401)
+        return jsonify(user)
+    except Error as exc:
+        return fail(str(exc), 500)
+
+@app.patch("/api/users/me")
+@require_auth
+def update_current_user():
+    profile_data = data()
+    if not isinstance(profile_data, dict):
+        return fail("Request body must be a JSON object")
+    username = profile_data.get("username")
+    if "username" in profile_data:
+        if not isinstance(username, str):
+            return fail("username must be text")
+        username = normalize_username(username)
+
+    full_name = profile_data.get("full_name")
+    if "full_name" in profile_data:
+        if full_name is not None and not isinstance(full_name, str):
+            return fail("full_name must be text or null")
+        full_name = (full_name.strip() or None) if full_name is not None else None
+        if full_name is not None and len(full_name) > 150:
+            return fail("full_name must be 150 characters or fewer")
+
+    preferred_currency = profile_data.get("preferred_currency")
+    if "preferred_currency" in profile_data:
+        if not isinstance(preferred_currency, str):
+            return fail("preferred_currency must be a supported currency code")
+        preferred_currency = preferred_currency.strip().upper()
+        if preferred_currency not in SUPPORTED_CURRENCIES:
+            return fail("preferred_currency must be INR, USD, EUR or GBP")
+
+    try:
+        current = query_one(
+            """SELECT id,username,email,full_name,preferred_currency
+               FROM users WHERE id=%s""",
+            (g.user_id,),
+        )
+        if not current:
+            session.clear()
+            return fail("Authentication required", 401)
+
+        username = username if "username" in profile_data else current["username"]
+        username_changed = username != current["username"]
+        if username_changed and not valid_username(username):
+            return fail("username must be 1 to 100 characters and include a letter or number")
+        full_name = full_name if "full_name" in profile_data else current.get("full_name")
+        preferred_currency = (
+            preferred_currency
+            if "preferred_currency" in profile_data
+            else current.get("preferred_currency") or "INR"
+        )
+        if username_changed:
+            duplicate = query_one(
+                "SELECT id FROM users WHERE username=%s AND id<>%s LIMIT 1",
+                (username, g.user_id),
+            )
+            if duplicate:
+                return fail("That username is already in use", 409)
+        execute(
+            """UPDATE users
+               SET username=%s,full_name=%s,preferred_currency=%s
+               WHERE id=%s""",
+            (username, full_name, preferred_currency, g.user_id),
+        )
+        user = query_one(
+            """SELECT id,username,email,full_name,preferred_currency
+               FROM users WHERE id=%s""",
+            (g.user_id,),
+        )
+        if not user:
+            session.clear()
+            return fail("Authentication required", 401)
+        return jsonify(user)
+    except IntegrityError:
+        return fail("That username is already in use", 409)
+    except Error as exc:
+        return fail(str(exc), 500)
+
+@app.post("/api/users/me/password")
+@require_auth
+def change_current_user_password():
+    password_data = data()
+    if not isinstance(password_data, dict):
+        return fail("Request body must be a JSON object")
+    current_password = password_data.get("current_password")
+    new_password = password_data.get("new_password")
+    confirm_password = password_data.get("confirm_password")
+    if not all(
+        isinstance(value, str) and value
+        for value in (current_password, new_password, confirm_password)
+    ):
+        return fail("Current password, new password and confirmation are required")
+    if len(new_password) < 8:
+        return fail("new_password must be at least 8 characters")
+    if new_password != confirm_password:
+        return fail("New password confirmation does not match")
+    try:
+        user = query_one(
+            "SELECT password_hash FROM users WHERE id=%s", (g.user_id,)
+        )
+        if not user:
+            session.clear()
+            return fail("Authentication required", 401)
+        if not check_password_hash(user["password_hash"], current_password):
+            return fail("Current password is incorrect", 400)
+        execute(
+            "UPDATE users SET password_hash=%s WHERE id=%s",
+            (generate_password_hash(new_password), g.user_id),
+        )
+        return jsonify({"message": "Password changed successfully"})
+    except Error as exc:
+        return fail(str(exc), 500)
+
+@app.post("/api/users/logout")
+def logout():
+    session.clear()
+    return jsonify({"message": "Signed out"})
+
 @app.get("/api/users/<int:user_id>")
+@require_auth
 def get_user(user_id):
+    if user_id != g.user_id:
+        return fail("User not found", 404)
     try:
         user = query_one("SELECT id,username,email,created_at FROM users WHERE id=%s", (user_id,))
         return (jsonify(user), 200) if user else fail("User not found", 404)
@@ -323,12 +672,13 @@ def get_user(user_id):
 
 # TRIP MANAGEMENT
 @app.post("/api/trips")
+@require_auth
 def create_trip():
     d = data()
-    title, creator = str(d.get("title", "")).strip(), d.get("created_by")
+    title, creator = str(d.get("title", "")).strip(), g.user_id
     description = d.get("description")
-    if not title or not isinstance(creator, int):
-        return fail("title and integer created_by are required")
+    if not title:
+        return fail("title is required")
     conn = get_connection()
     cur = conn.cursor()
     try:
@@ -349,21 +699,24 @@ def create_trip():
         conn.close()
 
 @app.get("/api/trips")
+@require_auth
 def list_trips():
-    user_id = request.args.get("user_id", type=int)
     try:
         ensure_trip_planning_columns()
-        if user_id is None:
-            rows = query_all("SELECT * FROM trips ORDER BY created_at DESC")
-        else:
-            rows = query_all(
-                """SELECT t.* FROM trips t JOIN trip_members m ON m.trip_id=t.id
-                   WHERE m.user_id=%s ORDER BY t.created_at DESC""", (user_id,))
+        rows = query_all(
+            """SELECT DISTINCT t.* FROM trips t
+               LEFT JOIN trip_members m ON m.trip_id=t.id
+               WHERE t.created_by=%s OR m.user_id=%s
+               ORDER BY t.created_at DESC""",
+            (g.user_id, g.user_id),
+        )
         return jsonify([serialize_trip(row) for row in rows])
     except Error as exc:
         return fail(str(exc), 500)
 
 @app.get("/api/trips/<int:trip_id>")
+@require_auth
+@require_trip_access()
 def get_trip(trip_id):
     try:
         ensure_trip_planning_columns()
@@ -373,6 +726,8 @@ def get_trip(trip_id):
         return fail(str(exc), 500)
 
 @app.patch("/api/trips/<int:trip_id>")
+@require_auth
+@require_trip_access(owner_only=True)
 def update_trip(trip_id):
     d = data()
     try:
@@ -389,6 +744,8 @@ def update_trip(trip_id):
         return fail(str(exc), 500)
 
 @app.delete("/api/trips/<int:trip_id>")
+@require_auth
+@require_trip_access(owner_only=True)
 def delete_trip(trip_id):
     try:
         _, count = execute("DELETE FROM trips WHERE id=%s", (trip_id,))
@@ -398,38 +755,206 @@ def delete_trip(trip_id):
 
 # TRIP PARTICIPANTS
 @app.get("/api/trips/<int:trip_id>/members")
+@require_auth
+@require_trip_access()
 def list_members(trip_id):
     try:
         return jsonify(query_all(
-            """SELECT u.id,u.username,u.email,m.joined_at
+            """SELECT u.id,u.username,m.joined_at
                FROM trip_members m JOIN users u ON u.id=m.user_id
                WHERE m.trip_id=%s ORDER BY m.joined_at""", (trip_id,)))
     except Error as exc:
         return fail(str(exc), 500)
 
 @app.post("/api/trips/<int:trip_id>/members")
+@require_auth
+@require_trip_access(owner_only=True)
 def add_member(trip_id):
-    user_id = data().get("user_id")
-    if not isinstance(user_id, int):
-        return fail("integer user_id is required")
+    return fail("Invite the user and wait for them to accept", 410)
+
+@app.post("/api/trips/<int:trip_id>/invitations")
+@require_auth
+@require_trip_access(owner_only=True)
+def invite_trip_member(trip_id):
+    invitation_data = data()
+    if not isinstance(invitation_data, dict):
+        return fail("Request body must be a JSON object")
+    username = invitation_data.get("username")
+    if not isinstance(username, str):
+        return fail("username is required")
+    username = normalize_username(username)
+    if not valid_username(username):
+        return fail("Enter a valid username")
+
     try:
-        execute("INSERT INTO trip_members (trip_id,user_id) VALUES (%s,%s)", (trip_id, user_id))
-        return jsonify({"message": "Member added", "trip_id": trip_id, "user_id": user_id}), 201
+        invitee = query_one(
+            "SELECT id,username FROM users WHERE username=%s LIMIT 1",
+            (username,),
+        )
+        if not invitee or invitee["id"] == g.user_id:
+            return fail("Invitation could not be created", 409)
+        if query_one(
+            "SELECT 1 AS is_member FROM trip_members WHERE trip_id=%s AND user_id=%s",
+            (trip_id, invitee["id"]),
+        ):
+            return fail("Invitation could not be created", 409)
+        if query_one(
+            """SELECT 1 AS is_pending FROM trip_invitations
+               WHERE trip_id=%s AND invited_user_id=%s AND status='pending'""",
+            (trip_id, invitee["id"]),
+        ):
+            return fail("Invitation could not be created", 409)
+        invitation_id, _ = execute(
+            """INSERT INTO trip_invitations
+               (trip_id,invited_user_id,invited_by,status)
+               VALUES (%s,%s,%s,'pending')""",
+            (trip_id, invitee["id"], g.user_id),
+        )
+        return jsonify({
+            "id": invitation_id,
+            "invited_username": invitee["username"],
+            "status": "pending",
+        }), 201
     except IntegrityError:
-        return fail("Trip/user does not exist or user is already a member", 409)
+        return fail("Invitation could not be created", 409)
+    except Error as exc:
+        return fail(str(exc), 500)
+
+@app.get("/api/trips/<int:trip_id>/invitations")
+@require_auth
+@require_trip_access(owner_only=True)
+def list_trip_invitations(trip_id):
+    try:
+        return jsonify(query_all(
+            """SELECT i.id,u.username AS invited_username,i.status,
+                      i.created_at,i.responded_at
+               FROM trip_invitations i
+               JOIN users u ON u.id=i.invited_user_id
+               WHERE i.trip_id=%s AND i.status='pending'
+               ORDER BY i.created_at DESC,i.id DESC""",
+            (trip_id,),
+        ))
+    except Error as exc:
+        return fail(str(exc), 500)
+
+@app.delete("/api/trips/<int:trip_id>/invitations/<int:invitation_id>")
+@require_auth
+@require_trip_access(owner_only=True)
+def cancel_trip_invitation(trip_id, invitation_id):
+    try:
+        _, count = execute(
+            """DELETE FROM trip_invitations
+               WHERE id=%s AND trip_id=%s AND status='pending'""",
+            (invitation_id, trip_id),
+        )
+        if not count:
+            return fail("Pending invitation not found", 404)
+        return jsonify({"message": "Invitation cancelled"}), 200
     except Error as exc:
         return fail(str(exc), 500)
 
 @app.delete("/api/trips/<int:trip_id>/members/<int:user_id>")
+@require_auth
+@require_trip_access(owner_only=True)
 def remove_member(trip_id, user_id):
+    if user_id == g.user_id:
+        return fail("The trip owner cannot remove themselves", 400)
     try:
         _, count = execute("DELETE FROM trip_members WHERE trip_id=%s AND user_id=%s", (trip_id, user_id))
         return (jsonify({"message": "Member removed"}), 200) if count else fail("Membership not found", 404)
     except Error as exc:
         return fail(str(exc), 500)
 
+@app.get("/api/invitations/received")
+@require_auth
+def list_received_invitations():
+    try:
+        return jsonify(query_all(
+            """SELECT i.id,t.id AS trip_id,t.title AS trip_title,
+                      u.username AS inviter_username,i.created_at
+               FROM trip_invitations i
+               JOIN trips t ON t.id=i.trip_id
+               JOIN users u ON u.id=i.invited_by
+               WHERE i.invited_user_id=%s AND i.status='pending'
+               ORDER BY i.created_at DESC,i.id DESC""",
+            (g.user_id,),
+        ))
+    except Error as exc:
+        return fail(str(exc), 500)
+
+def respond_to_trip_invitation(invitation_id, new_status):
+    connection = None
+    cursor = None
+    try:
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            """SELECT id,trip_id,invited_user_id,status
+               FROM trip_invitations WHERE id=%s FOR UPDATE""",
+            (invitation_id,),
+        )
+        invitation = cursor.fetchone()
+        if not invitation or invitation["invited_user_id"] != g.user_id:
+            connection.rollback()
+            return fail("Invitation not found", 404)
+        if invitation["status"] != "pending":
+            connection.rollback()
+            return fail("Invitation is no longer pending", 409)
+
+        if new_status == "accepted":
+            cursor.execute(
+                "SELECT user_id FROM trip_members WHERE trip_id=%s AND user_id=%s FOR UPDATE",
+                (invitation["trip_id"], g.user_id),
+            )
+            if not cursor.fetchone():
+                cursor.execute(
+                    "INSERT INTO trip_members (trip_id,user_id) VALUES (%s,%s)",
+                    (invitation["trip_id"], g.user_id),
+                )
+
+        cursor.execute(
+            """UPDATE trip_invitations
+               SET status=%s,responded_at=CURRENT_TIMESTAMP
+               WHERE id=%s AND invited_user_id=%s AND status='pending'""",
+            (new_status, invitation_id, g.user_id),
+        )
+        if cursor.rowcount != 1:
+            connection.rollback()
+            return fail("Invitation is no longer pending", 409)
+        connection.commit()
+        return jsonify({
+            "message": f"Invitation {new_status}",
+            "trip_id": invitation["trip_id"],
+            "status": new_status,
+        }), 200
+    except IntegrityError:
+        if connection is not None:
+            connection.rollback()
+        return fail("Invitation response could not be saved", 409)
+    except Error:
+        if connection is not None:
+            connection.rollback()
+        return fail("Invitation response could not be saved", 500)
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if connection is not None:
+            connection.close()
+
+@app.post("/api/invitations/<int:invitation_id>/accept")
+@require_auth
+def accept_trip_invitation(invitation_id):
+    return respond_to_trip_invitation(invitation_id, "accepted")
+
+@app.post("/api/invitations/<int:invitation_id>/reject")
+@require_auth
+def reject_trip_invitation(invitation_id):
+    return respond_to_trip_invitation(invitation_id, "rejected")
+
 # ITINERARY MANAGEMENT
 @app.get("/api/trips/<int:trip_id>/itinerary")
+@require_auth
+@require_trip_access()
 def list_itinerary(trip_id):
     try:
         items = query_all(
@@ -452,6 +977,8 @@ def list_itinerary(trip_id):
         return fail(str(exc), 500)
 
 @app.patch("/api/trips/<int:trip_id>/itinerary/schedule")
+@require_auth
+@require_trip_access()
 def update_itinerary_schedule(trip_id):
     d = data()
     day = d.get("day_number")
@@ -553,6 +1080,8 @@ def update_itinerary_schedule(trip_id):
             connection.close()
 
 @app.post("/api/trips/<int:trip_id>/itinerary")
+@require_auth
+@require_trip_access()
 def add_itinerary_item(trip_id):
     d = data()
     day, activity = d.get("day_number"), str(d.get("activity", "")).strip()
@@ -594,6 +1123,8 @@ def add_itinerary_item(trip_id):
         return fail(str(exc), 500)
 
 @app.patch("/api/itinerary/<int:item_id>")
+@require_auth
+@require_resource_access("itinerary", "item_id")
 def update_itinerary_item(item_id):
     d = data()
     try:
@@ -631,6 +1162,8 @@ def update_itinerary_item(item_id):
         return fail(str(exc), 500)
 
 @app.delete("/api/itinerary/<int:item_id>")
+@require_auth
+@require_resource_access("itinerary", "item_id")
 def delete_itinerary_item(item_id):
     try:
         _, count = execute("DELETE FROM itinerary WHERE id=%s", (item_id,))
@@ -643,6 +1176,8 @@ def delete_itinerary_item(item_id):
 from decimal import Decimal, InvalidOperation
 
 @app.post("/api/trips/<int:trip_id>/expenses")
+@require_auth
+@require_trip_access()
 def add_expense(trip_id):
     d = data()
     paid_by = d.get("paid_by")
@@ -722,6 +1257,8 @@ def add_expense(trip_id):
         conn.close()
 
 @app.get("/api/trips/<int:trip_id>/expenses")
+@require_auth
+@require_trip_access()
 def get_trip_expenses(trip_id):
     try:
         expenses = query_all(
@@ -734,6 +1271,8 @@ def get_trip_expenses(trip_id):
         return fail(str(exc), 500)
 
 @app.get("/api/expenses/<int:expense_id>/splits")
+@require_auth
+@require_resource_access("expenses", "expense_id")
 def get_expense_splits(expense_id):
     try:
         expense = query_one("SELECT id FROM expenses WHERE id=%s", (expense_id,))
@@ -751,6 +1290,8 @@ def get_expense_splits(expense_id):
 
 # BALANCES
 @app.get("/api/trips/<int:trip_id>/balances")
+@require_auth
+@require_trip_access()
 def get_trip_balances(trip_id):
     """Return each member's net position: positive = should receive, negative = owes."""
     try:
@@ -815,6 +1356,8 @@ def get_trip_balances(trip_id):
 
 # EDIT AND DELETE EXPENSES
 @app.patch("/api/expenses/<int:expense_id>")
+@require_auth
+@require_resource_access("expenses", "expense_id")
 def update_expense(expense_id):
     d = data()
     conn = get_connection()
@@ -895,6 +1438,8 @@ def update_expense(expense_id):
 
 
 @app.delete("/api/expenses/<int:expense_id>")
+@require_auth
+@require_resource_access("expenses", "expense_id")
 def delete_expense(expense_id):
     try:
         _, count = execute("DELETE FROM expenses WHERE id=%s", (expense_id,))
@@ -907,6 +1452,8 @@ def delete_expense(expense_id):
 
 # SETTLEMENTS
 @app.post("/api/trips/<int:trip_id>/settlements")
+@require_auth
+@require_trip_access()
 def add_settlement(trip_id):
     d = data()
     paid_by, paid_to = d.get("paid_by"), d.get("paid_to")
@@ -951,6 +1498,8 @@ def add_settlement(trip_id):
 
 
 @app.get("/api/trips/<int:trip_id>/settlements")
+@require_auth
+@require_trip_access()
 def get_trip_settlements(trip_id):
     try:
         trip = query_one("SELECT id FROM trips WHERE id=%s", (trip_id,))
@@ -970,6 +1519,8 @@ def get_trip_settlements(trip_id):
 
 
 @app.delete("/api/settlements/<int:settlement_id>")
+@require_auth
+@require_resource_access("settlements", "settlement_id")
 def delete_settlement(settlement_id):
     try:
         _, count = execute("DELETE FROM settlements WHERE id=%s", (settlement_id,))

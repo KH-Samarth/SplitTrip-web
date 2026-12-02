@@ -79,6 +79,13 @@ class ItineraryScheduleTests(unittest.TestCase):
 class ItineraryScheduleRouteTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = 5
+        self.access_patcher = patch("splittrip.app.trip_access_error", return_value=None)
+        self.access_patcher.start()
+
+    def tearDown(self):
+        self.access_patcher.stop()
 
     def make_connection(self, rows, fail_on_update=None):
         class FakeCursor:
