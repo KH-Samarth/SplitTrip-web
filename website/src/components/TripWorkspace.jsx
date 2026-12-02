@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import ReceivedInvitations from './ReceivedInvitations'
 import TripExpenses from './TripExpenses'
 import TripItinerary from './TripItinerary'
 import TripMembers from './TripMembers'
@@ -13,7 +14,7 @@ const sections = [
   { id: 'members', label: 'Members' },
 ]
 
-export default function TripWorkspace({ tripId, initialTrip, user, onDashboard, onLogout }) {
+export default function TripWorkspace({ tripId, initialTrip, user, authError, onDashboard, onLogout }) {
   const [trip, setTrip] = useState(initialTrip || null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -45,6 +46,7 @@ export default function TripWorkspace({ tripId, initialTrip, user, onDashboard, 
           <span className="brand-mark">s</span><span>splittrip</span>
         </button>
         <div className="workspace-user">
+          <ReceivedInvitations />
           <span className="avatar">{user.username?.[0]?.toUpperCase() || 'S'}</span>
           <span className="user-name">{user.username}</span>
           <button onClick={onLogout} className="logout-btn">Sign out <span>↗</span></button>
@@ -52,6 +54,7 @@ export default function TripWorkspace({ tripId, initialTrip, user, onDashboard, 
       </header>
 
       <main className="workspace-main">
+        {authError && <p className="notice error workspace-error" role="alert">{authError}</p>}
         <button className="workspace-back text-btn" onClick={onDashboard}>← My journal</button>
         {loading && !trip && <div className="workspace-state"><span className="spinner spinner-dark" /> Finding your trip…</div>}
         {error && <p className="notice error workspace-error" role="alert">{error}<button className="notice-retry" onClick={() => { setError(''); setLoading(true); setReloadVersion(value => value + 1) }}>Try again</button></p>}
@@ -81,7 +84,7 @@ export default function TripWorkspace({ tripId, initialTrip, user, onDashboard, 
             {activeSection === 'overview' && <TripOverview trip={trip} />}
             {activeSection === 'itinerary' && <TripItinerary trip={trip} />}
             {activeSection === 'expenses' && <TripExpenses trip={trip} user={user} />}
-            {activeSection === 'members' && <TripMembers trip={trip} />}
+            {activeSection === 'members' && <TripMembers trip={trip} user={user} />}
           </div>
         </>}
       </main>

@@ -8,6 +8,18 @@ from splittrip.app import app
 class ItineraryRouteTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
+        with self.client.session_transaction() as browser_session:
+            browser_session["user_id"] = 5
+        self.access_patcher = patch("splittrip.app.trip_access_error", return_value=None)
+        self.access_patcher.start()
+        self.resource_access_patcher = patch(
+            "splittrip.app.resource_access_error", return_value=None
+        )
+        self.resource_access_patcher.start()
+
+    def tearDown(self):
+        self.access_patcher.stop()
+        self.resource_access_patcher.stop()
 
     def test_get_returns_legacy_rows_and_uses_sort_order_with_legacy_fallback(self):
         legacy_rows = [
