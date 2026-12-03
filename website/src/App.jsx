@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import { api, displayDate, fetchUserTrips, localDateString } from './api'
 import ReceivedInvitations from './components/ReceivedInvitations'
+import ProfileMenu from './components/ProfileMenu'
 import TripWorkspace from './components/TripWorkspace'
 import { useBrowserRouter } from './useBrowserRouter'
 
@@ -538,96 +539,6 @@ function PasswordChangeSection() {
   )
 }
 
-function getProfileInitials(user) {
-  const displayName = user.full_name?.trim() || user.username || ''
-  const words = displayName.trim().split(/\s+/).filter(Boolean)
-  if (!words.length) return 'S'
-  return words.length > 1
-    ? `${words[0][0]}${words[words.length - 1][0]}`.toUpperCase()
-    : words[0][0].toUpperCase()
-}
-
-function ProfileMenu({ user, onProfile, onLogout }) {
-  const [open, setOpen] = useState(false)
-  const menuRef = useRef(null)
-  const toggleRef = useRef(null)
-  const pointerInteraction = useRef(false)
-
-  useEffect(() => {
-    if (!open) return undefined
-
-    function closeOutside(event) {
-      if (!menuRef.current?.contains(event.target)) setOpen(false)
-    }
-
-    document.addEventListener('pointerdown', closeOutside)
-    return () => {
-      document.removeEventListener('pointerdown', closeOutside)
-    }
-  }, [open])
-
-  function goToProfile() {
-    setOpen(false)
-    onProfile()
-  }
-
-  function signOut() {
-    setOpen(false)
-    onLogout()
-  }
-
-  return (
-    <div
-      className={`profile-menu${open ? ' is-open' : ''}`}
-      ref={menuRef}
-      onPointerDownCapture={() => { pointerInteraction.current = true }}
-      onClickCapture={() => { pointerInteraction.current = false }}
-      onMouseEnter={() => {
-        if (window.matchMedia('(hover: hover)').matches) setOpen(true)
-      }}
-      onMouseLeave={() => {
-        if (!menuRef.current?.contains(document.activeElement)) setOpen(false)
-      }}
-      onFocus={() => {
-        if (!pointerInteraction.current) setOpen(true)
-      }}
-      onBlur={event => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
-      }}
-    >
-      <button
-        type="button"
-        className="profile-avatar-button"
-        aria-label="Open your profile"
-        onClick={goToProfile}
-      >
-        {getProfileInitials(user)}
-      </button>
-      <button
-        type="button"
-        className="profile-menu-toggle"
-        ref={toggleRef}
-        aria-label="Toggle profile menu"
-        aria-haspopup="true"
-        aria-expanded={open}
-        aria-controls="profile-menu-options"
-        onClick={() => {
-          if (window.matchMedia('(hover: hover)').matches) setOpen(true)
-          else setOpen(value => !value)
-        }}
-      >⌄</button>
-      <div className="profile-dropdown" id="profile-menu-options">
-        <div className="profile-menu-identity">
-          <strong>{user.username}</strong>
-          <span>{user.email}</span>
-        </div>
-        <button type="button" onClick={goToProfile}>Profile</button>
-        <button type="button" onClick={signOut}>Logout</button>
-      </div>
-    </div>
-  )
-}
-
 function Dashboard({ user, authError, onLogout, onOpenTrip, onUserUpdated, page, navigate }) {
   const [today] = useState(() => localDateString(new Date()))
   const [trips, setTrips] = useState([])
@@ -713,7 +624,7 @@ function Dashboard({ user, authError, onLogout, onOpenTrip, onUserUpdated, page,
             {error && <p className="notice error" role="alert">{error}</p>}
             {loading ? <div className="loading-trips"><span className="spinner spinner-dark" /> Finding your trips…</div> : trips.length === 0 ? <div className="empty-state"><span className="empty-compass">⌖</span><div><span className="eyebrow">PAGE ONE</span><h3>Your next story starts here.</h3><p>Plan a trip and it’ll find a home in your journal. No plans yet? That’s a lovely place to start.</p><a className="secondary-btn" href="#planner">Dream up a trip <span>↗</span></a></div></div> : <div className="trip-grid">{trips.map((trip, index) => <button className={`trip-card trip-card-${index % 3}`} key={trip.id} onClick={() => onOpenTrip(trip)}>
               <span className={`trip-art art-${index % 3}`}><span className="trip-art-mark" aria-hidden="true">{['✳','⌁','✦'][index % 3]}</span><span className="trip-art-label">POSTCARD NO. {String(index + 1).padStart(2, '0')}</span><span className="trip-art-location">⌖ {trip.destination || trip.title}</span></span>
-              <span className="trip-card-content"><span className="trip-card-top"><span className="trip-label">{trip.status === 'Completed' ? 'A MEMORY' : 'ON THE HORIZON'}</span><span className={`trip-status ${trip.status === 'Upcoming' ? 'status-upcoming' : ''}`}>{trip.status || 'Planned'}</span></span><strong>{trip.title}</strong><span className="trip-description">{trip.description || trip.summary || 'Your itinerary is ready to explore.'}</span><span className="trip-card-meta">{trip.start_date ? displayDate(trip.start_date) : 'Date to be decided'}{trip.traveller_count ? ` · ${trip.traveller_count} ${trip.traveller_count === 1 ? 'traveller' : 'travellers'}` : ''}</span><span className="trip-open">Open trip <span>↗</span></span></span>
+              <span className="trip-card-content"><span className="trip-card-top"><span className="trip-label">{trip.status === 'Completed' ? 'A MEMORY' : 'ON THE HORIZON'}</span><span className={`trip-status ${trip.status === 'Upcoming' ? 'status-upcoming' : ''}`}>{trip.status || 'Planned'}</span></span><strong>{trip.title}</strong><span className="trip-description">{trip.description || trip.summary || 'Your itinerary is ready to explore.'}</span><span className="trip-card-meta">{trip.start_date ? displayDate(trip.start_date) : 'Date to be decided'}{Number.isInteger(Number(trip.member_count)) ? ` · ${trip.member_count} ${Number(trip.member_count) === 1 ? 'member' : 'members'}${trip.traveller_count ? ` · capacity ${trip.traveller_count}` : ''}` : ''}</span><span className="trip-open">Open trip <span>↗</span></span></span>
             </button>)}</div>}
           </section>
         </>}
@@ -766,6 +677,7 @@ export default function App() {
       user={user}
       authError={authError}
       onDashboard={() => navigate('/dashboard')}
+      onProfile={() => navigate('/profile')}
       onLogout={logout}
     />
   }

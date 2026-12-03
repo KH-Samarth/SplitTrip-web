@@ -7,17 +7,26 @@ from splittrip.app import app
 
 
 class InvitationCursor:
-    def __init__(self, invitation, existing_member=None):
+    def __init__(self, invitation, existing_member=None, traveller_count=3, member_count=1):
         self.invitation = invitation
         self.existing_member = existing_member
+        self.traveller_count = traveller_count
+        self.member_count = member_count
         self.calls = []
         self.rowcount = 0
+        self.lastrowid = 32
         self._result = None
 
     def execute(self, statement, params=()):
         self.calls.append((statement, params))
         if "FROM trip_invitations WHERE id=%s FOR UPDATE" in statement:
             self._result = self.invitation
+        elif "SELECT traveller_count FROM trips" in statement:
+            self._result = {"traveller_count": self.traveller_count}
+        elif "SELECT COUNT(*) AS member_count FROM trip_members" in statement:
+            self._result = {"member_count": self.member_count}
+        elif "SELECT COUNT(*) AS pending_count FROM trip_invitations" in statement:
+            self._result = {"pending_count": 0}
         elif "SELECT user_id FROM trip_members" in statement:
             self._result = self.existing_member
         elif statement.startswith("UPDATE trip_invitations"):
@@ -36,8 +45,10 @@ class InvitationCursor:
 
 
 class InvitationConnection:
-    def __init__(self, invitation, existing_member=None):
-        self.recording_cursor = InvitationCursor(invitation, existing_member)
+    def __init__(self, invitation, existing_member=None, **cursor_options):
+        self.recording_cursor = InvitationCursor(
+            invitation, existing_member, **cursor_options
+        )
         self.commits = 0
         self.rollbacks = 0
         self.closed = False
@@ -53,6 +64,59 @@ class InvitationConnection:
 
     def close(self):
         self.closed = True
+
+
+class CreateInvitationCursor:
+    def __init__(
+        self, traveller_count=3, member_count=1, pending_count=0, fail_insert=False
+    ):
+        self.traveller_count = traveller_count
+        self.member_count = member_count
+        self.pending_count = pending_count
+        self.fail_insert = fail_insert
+        self.calls = []
+        self.lastrowid = 31
+        self._result = None
+
+    def execute(self, statement, params=()):
+        self.calls.append((statement, params))
+        if statement.startswith("INSERT INTO trip_invitations") and self.fail_insert:
+            raise IntegrityError("duplicate pending invitation")
+        if "SELECT traveller_count FROM trips" in statement:
+            self._result = {"traveller_count": self.traveller_count}
+        elif "SELECT COUNT(*) AS member_count FROM trip_members" in statement:
+            self._result = {"member_count": self.member_count}
+        elif "SELECT COUNT(*) AS pending_count FROM trip_invitations" in statement:
+            self._result = {"pending_count": self.pending_count}
+        else:
+            self._result = None
+
+    def fetchone(self):
+        result = self._result
+        self._result = None
+        return result
+
+    def close(self):
+        pass
+
+
+class CreateInvitationConnection:
+    def __init__(self, **cursor_options):
+        self.recording_cursor = CreateInvitationCursor(**cursor_options)
+        self.commits = 0
+        self.rollbacks = 0
+
+    def cursor(self, dictionary=False):
+        return self.recording_cursor
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        pass
 
 
 class TripInvitationRouteTests(unittest.TestCase):
@@ -74,7 +138,10 @@ class TripInvitationRouteTests(unittest.TestCase):
                 None,
                 None,
             ],
-        ), patch("splittrip.app.execute", return_value=(31, 1)) as insert:
+        ), patch(
+            "splittrip.app.get_connection",
+            return_value=CreateInvitationConnection(),
+        ) as get_connection:
             response = self.client.post(
                 "/api/trips/4/invitations",
                 json={"username": "  Traveler  "},
@@ -85,8 +152,44 @@ class TripInvitationRouteTests(unittest.TestCase):
             "invited_username": "Traveler",
             "status": "pending",
         })
-        self.assertEqual(insert.call_args.args[1], (4, 12, 7))
+        create_connection = get_connection.return_value
+        insert = next(
+            call for call in create_connection.recording_cursor.calls
+            if call[0].startswith("INSERT INTO trip_invitations")
+        )
+        self.assertEqual(insert[1], (4, 12, 7))
         self.assertNotIn("email", response.get_json())
+
+    def test_pending_invitations_reserve_trip_capacity(self):
+        self.sign_in_as(7)
+        with patch(
+            "splittrip.app.query_one",
+            side_effect=[
+                {"id": 4, "created_by": 7},
+                {"id": 12, "username": "Traveler"},
+                None,
+                None,
+            ],
+        ), patch(
+            "splittrip.app.get_connection",
+            return_value=CreateInvitationConnection(
+                traveller_count=3,
+                member_count=2,
+                pending_count=1,
+            ),
+        ) as get_connection:
+            response = self.client.post(
+                "/api/trips/4/invitations",
+                json={"username": "Traveler"},
+            )
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Trip is full", response.get_json()["error"])
+        connection = get_connection.return_value
+        self.assertFalse(any(
+            call[0].startswith("INSERT INTO trip_invitations")
+            for call in connection.recording_cursor.calls
+        ))
+        self.assertEqual(connection.rollbacks, 1)
 
     def test_unknown_username_is_handled_without_account_details(self):
         self.sign_in_as(7)
@@ -175,8 +278,8 @@ class TripInvitationRouteTests(unittest.TestCase):
                 None,
             ],
         ), patch(
-            "splittrip.app.execute",
-            side_effect=IntegrityError("duplicate pending invitation"),
+            "splittrip.app.get_connection",
+            return_value=CreateInvitationConnection(fail_insert=True),
         ):
             response = self.client.post(
                 "/api/trips/4/invitations",
@@ -303,6 +406,29 @@ class TripInvitationRouteTests(unittest.TestCase):
         self.assertEqual(membership_inserts[0][1], (4, 12))
         self.assertEqual(connection.commits, 1)
         self.assertTrue(connection.closed)
+
+    def test_invitation_acceptance_rejects_a_trip_that_is_already_at_capacity(self):
+        self.sign_in_as(12)
+        invitation = {
+            "id": 31,
+            "trip_id": 4,
+            "invited_user_id": 12,
+            "status": "pending",
+        }
+        connection = InvitationConnection(
+            invitation,
+            traveller_count=1,
+            member_count=1,
+        )
+        with patch("splittrip.app.get_connection", return_value=connection):
+            response = self.client.post("/api/invitations/31/accept")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Trip is full", response.get_json()["error"])
+        self.assertFalse(any(
+            call[0].startswith("INSERT INTO trip_members")
+            for call in connection.recording_cursor.calls
+        ))
+        self.assertEqual(connection.rollbacks, 1)
 
     def test_rejection_does_not_create_membership(self):
         self.sign_in_as(12)

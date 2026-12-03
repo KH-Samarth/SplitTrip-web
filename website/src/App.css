@@ -337,6 +337,17 @@ footer .footer-year { margin-left: auto; color: #77736A; font-size: var(--font-o
 .expense-form label { margin-bottom: 10px; }
 .expense-form .form-footnote { margin: -2px 0 10px; }
 .expense-form .primary-btn { padding: 10px; font-size: var(--font-small); }
+.expense-participants { margin: 0 0 12px; padding: 0; border: 0; }
+.expense-participants legend { margin-bottom: 8px; color: var(--ink); font-size: var(--font-control); font-weight: 700; }
+.expense-participant-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 7px; }
+.expense-participant-list label { min-width: 0; display: flex; flex-direction: row; align-items: center; gap: 8px; margin: 0; padding: 9px 10px; border: 1px solid #E5DED0; border-radius: 8px; background: #FFFEFA; color: var(--ink); font-size: var(--font-small); font-weight: 550; cursor: pointer; }
+.expense-participant-list input[type="checkbox"] { width: 16px; height: 16px; flex: 0 0 auto; margin: 0; padding: 0; accent-color: var(--teal); }
+.expense-participant-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.expense-split-mode { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; color: var(--muted); font-size: var(--font-caption); }
+.expense-split-mode strong { color: var(--ink); font-size: var(--font-small); }
+.expense-split-radio { color: var(--teal); font-size: 15px; }
+.capacity-notice { max-width: 630px; margin: 12px 0; background: #FFF4E4; color: #795B2C; }
+.member-invite-form input:disabled { background: #F2EFE8; cursor: not-allowed; }
 .settlement-list { border-top: 1px solid var(--line); }
 .settlement-item { display: flex; align-items: center; gap: 10px; padding: 11px 2px; border-bottom: 1px solid var(--line); }
 .settlement-check { width: 25px; height: 25px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 50%; background: var(--mint); color: #377A65; font-size: 12px; }

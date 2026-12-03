@@ -5,6 +5,7 @@ import TripExpenses from './TripExpenses'
 import TripItinerary from './TripItinerary'
 import TripMembers from './TripMembers'
 import TripOverview from './TripOverview'
+import ProfileMenu from './ProfileMenu'
 import './TripWorkspace.css'
 
 const sections = [
@@ -14,7 +15,7 @@ const sections = [
   { id: 'members', label: 'Members' },
 ]
 
-export default function TripWorkspace({ tripId, initialTrip, user, authError, onDashboard, onLogout }) {
+export default function TripWorkspace({ tripId, initialTrip, user, authError, onDashboard, onProfile, onLogout }) {
   const [trip, setTrip] = useState(initialTrip || null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -47,9 +48,7 @@ export default function TripWorkspace({ tripId, initialTrip, user, authError, on
         </button>
         <div className="workspace-user">
           <ReceivedInvitations />
-          <span className="avatar">{user.username?.[0]?.toUpperCase() || 'S'}</span>
-          <span className="user-name">{user.username}</span>
-          <button onClick={onLogout} className="logout-btn">Sign out <span>↗</span></button>
+          <ProfileMenu user={user} onProfile={onProfile} onLogout={onLogout} />
         </div>
       </header>
 

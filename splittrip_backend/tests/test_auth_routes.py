@@ -120,6 +120,24 @@ class AuthenticationRouteTests(unittest.TestCase):
             response = self.client.get("/api/trips?user_id=99")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(query.call_args.args[1], (12, 12))
+        self.assertIn("AS member_count", query.call_args.args[0])
+
+    def test_trip_detail_includes_actual_member_count(self):
+        self.sign_in_as(12)
+        trip = {
+            "id": 4,
+            "created_by": 12,
+            "title": "Shared trip",
+            "traveller_count": 8,
+            "member_count": 3,
+        }
+        with patch("splittrip.app.ensure_trip_planning_columns"), patch(
+            "splittrip.app.trip_access_error", return_value=None
+        ), patch("splittrip.app.query_one", return_value=trip) as query:
+            response = self.client.get("/api/trips/4")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["member_count"], 3)
+        self.assertIn("AS member_count", query.call_args.args[0])
 
     def test_non_member_cannot_read_trip_or_nested_itinerary(self):
         self.sign_in_as(12)

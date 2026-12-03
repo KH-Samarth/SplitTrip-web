@@ -17,6 +17,10 @@ export default function TripMembers({ trip, user }) {
   const [success, setSuccess] = useState('')
   const [reloadVersion, setReloadVersion] = useState(0)
   const isOwner = Number(trip.created_by) === Number(user.id)
+  const capacity = Number(trip.traveller_count)
+  const capacityFull = Number.isFinite(capacity)
+    && capacity > 0
+    && members.length + invitations.length >= capacity
 
   function reload() {
     setLoading(true)
@@ -98,6 +102,9 @@ export default function TripMembers({ trip, user }) {
       </div>
       {error && <p className="notice error" role="alert">{error}</p>}
       {success && <p className="notice success" role="status">{success}</p>}
+      {isOwner && capacityFull && <p className="notice capacity-notice" role="status">
+        Trip is full. Its capacity is {capacity} {capacity === 1 ? 'member' : 'members'}, including pending invitations.
+      </p>}
       {isOwner && <form className="member-invite-form" onSubmit={invite}>
         <label htmlFor="trip-invite-username">Invite someone by username</label>
         <div>
@@ -108,9 +115,10 @@ export default function TripMembers({ trip, user }) {
             onChange={event => setUsername(event.target.value)}
             placeholder="Their SplitTrip username"
             maxLength={100}
+            disabled={capacityFull}
             required
           />
-          <button className="primary-btn" disabled={Boolean(busyAction) || !username.trim()}>
+          <button className="primary-btn" disabled={Boolean(busyAction) || capacityFull || !username.trim()}>
             {busyAction === 'invite' ? 'Sending…' : 'Send invite'}
           </button>
         </div>

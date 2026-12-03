@@ -704,7 +704,10 @@ def list_trips():
     try:
         ensure_trip_planning_columns()
         rows = query_all(
-            """SELECT DISTINCT t.* FROM trips t
+            """SELECT DISTINCT t.*,
+                      (SELECT COUNT(*) FROM trip_members members
+                       WHERE members.trip_id=t.id) AS member_count
+               FROM trips t
                LEFT JOIN trip_members m ON m.trip_id=t.id
                WHERE t.created_by=%s OR m.user_id=%s
                ORDER BY t.created_at DESC""",
@@ -720,7 +723,13 @@ def list_trips():
 def get_trip(trip_id):
     try:
         ensure_trip_planning_columns()
-        trip = query_one("SELECT * FROM trips WHERE id=%s", (trip_id,))
+        trip = query_one(
+            """SELECT t.*,
+                      (SELECT COUNT(*) FROM trip_members members
+                       WHERE members.trip_id=t.id) AS member_count
+               FROM trips t WHERE t.id=%s""",
+            (trip_id,),
+        )
         return (jsonify(serialize_trip(trip)), 200) if trip else fail("Trip not found", 404)
     except Error as exc:
         return fail(str(exc), 500)
@@ -804,12 +813,46 @@ def invite_trip_member(trip_id):
             (trip_id, invitee["id"]),
         ):
             return fail("Invitation could not be created", 409)
-        invitation_id, _ = execute(
-            """INSERT INTO trip_invitations
-               (trip_id,invited_user_id,invited_by,status)
-               VALUES (%s,%s,%s,'pending')""",
-            (trip_id, invitee["id"], g.user_id),
-        )
+        connection = get_connection()
+        cursor = connection.cursor(dictionary=True)
+        try:
+            cursor.execute(
+                "SELECT traveller_count FROM trips WHERE id=%s FOR UPDATE",
+                (trip_id,),
+            )
+            trip = cursor.fetchone()
+            if not trip:
+                connection.rollback()
+                return fail("Trip not found", 404)
+            cursor.execute(
+                "SELECT COUNT(*) AS member_count FROM trip_members WHERE trip_id=%s",
+                (trip_id,),
+            )
+            member_count = cursor.fetchone()["member_count"]
+            cursor.execute(
+                """SELECT COUNT(*) AS pending_count FROM trip_invitations
+                   WHERE trip_id=%s AND status='pending'""",
+                (trip_id,),
+            )
+            pending_count = cursor.fetchone()["pending_count"]
+            if member_count + pending_count >= trip["traveller_count"]:
+                connection.rollback()
+                return fail("Trip is full; its member capacity has been reached", 409)
+
+            cursor.execute(
+                """INSERT INTO trip_invitations
+                   (trip_id,invited_user_id,invited_by,status)
+                   VALUES (%s,%s,%s,'pending')""",
+                (trip_id, invitee["id"], g.user_id),
+            )
+            invitation_id = cursor.lastrowid
+            connection.commit()
+        except Error:
+            connection.rollback()
+            raise
+        finally:
+            cursor.close()
+            connection.close()
         return jsonify({
             "id": invitation_id,
             "invited_username": invitee["username"],
@@ -903,10 +946,26 @@ def respond_to_trip_invitation(invitation_id, new_status):
 
         if new_status == "accepted":
             cursor.execute(
+                "SELECT traveller_count FROM trips WHERE id=%s FOR UPDATE",
+                (invitation["trip_id"],),
+            )
+            trip = cursor.fetchone()
+            if not trip:
+                connection.rollback()
+                return fail("Trip not found", 404)
+            cursor.execute(
                 "SELECT user_id FROM trip_members WHERE trip_id=%s AND user_id=%s FOR UPDATE",
                 (invitation["trip_id"], g.user_id),
             )
             if not cursor.fetchone():
+                cursor.execute(
+                    "SELECT COUNT(*) AS member_count FROM trip_members WHERE trip_id=%s",
+                    (invitation["trip_id"],),
+                )
+                member_count = cursor.fetchone()["member_count"]
+                if member_count >= trip["traveller_count"]:
+                    connection.rollback()
+                    return fail("Trip is full; its member capacity has been reached", 409)
                 cursor.execute(
                     "INSERT INTO trip_members (trip_id,user_id) VALUES (%s,%s)",
                     (invitation["trip_id"], g.user_id),
@@ -1173,14 +1232,49 @@ def delete_itinerary_item(item_id):
 
 
 # EXPENSE MANAGEMENT + EQUAL SPLITTING
-from decimal import Decimal, InvalidOperation
+
+
+def expense_split_rows(expense_id, participant_ids, total_cents):
+    base_share, remainder = divmod(total_cents, len(participant_ids))
+    return [
+        (
+            expense_id,
+            user_id,
+            Decimal(base_share + (1 if index < remainder else 0)) / Decimal(100),
+            0,
+        )
+        for index, user_id in enumerate(participant_ids)
+    ]
+
+
+def validated_expense_participants(value, member_ids):
+    if not isinstance(value, list):
+        return None
+    if not value or any(
+        not isinstance(user_id, int) or isinstance(user_id, bool)
+        for user_id in value
+    ) or len(set(value)) != len(value):
+        return None
+    participant_ids = sorted(value)
+
+    if not participant_ids or any(user_id not in member_ids for user_id in participant_ids):
+        return None
+    return participant_ids
 
 @app.post("/api/trips/<int:trip_id>/expenses")
 @require_auth
 @require_trip_access()
 def add_expense(trip_id):
     d = data()
-    paid_by = d.get("paid_by")
+    if not isinstance(d, dict):
+        return fail("Request body must be a JSON object")
+    if "paid_by" in d and (
+        not isinstance(d["paid_by"], int)
+        or isinstance(d["paid_by"], bool)
+        or d["paid_by"] != g.user_id
+    ):
+        return fail("The authenticated user must be the expense payer", 400)
+    paid_by = g.user_id
     description = str(d.get("description", "Trip Expense")).strip()
     if "expense_date" in d:
         expense_date = parse_expense_date(d["expense_date"])
@@ -1189,8 +1283,6 @@ def add_expense(trip_id):
     else:
         expense_date = datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
-    if not isinstance(paid_by, int) or isinstance(paid_by, bool):
-        return fail("integer paid_by is required")
     if not description:
         return fail("description cannot be empty")
     if len(description) > 255:
@@ -1211,13 +1303,18 @@ def add_expense(trip_id):
     conn = get_connection()
     cur = conn.cursor()
     try:
-        # Every expense is split equally among the trip's current members.
+        # Equal shares are calculated in cents so the total always matches.
         cur.execute("SELECT user_id FROM trip_members WHERE trip_id=%s ORDER BY user_id", (trip_id,))
         member_ids = [row[0] for row in cur.fetchall()]
         if not member_ids:
             return fail("No members found in this trip to split with", 400)
         if paid_by not in member_ids:
-            return fail("paid_by must be a member of this trip", 400)
+            return fail("The authenticated user must be a member of this trip", 400)
+        participant_ids = validated_expense_participants(
+            d.get("participant_ids", member_ids), set(member_ids)
+        )
+        if participant_ids is None:
+            return fail("participant_ids must contain distinct trip members", 400)
 
         cur.execute(
             "INSERT INTO expenses (trip_id, paid_by, amount, description, expense_date) VALUES (%s,%s,%s,%s,%s)",
@@ -1225,14 +1322,7 @@ def add_expense(trip_id):
         )
         expense_id = cur.lastrowid
 
-        # Split in cents so the shares always add up exactly to the expense.
-        base_share, remainder = divmod(total_cents, len(member_ids))
-        split_rows = []
-        for index, user_id in enumerate(member_ids):
-            share_cents = base_share + (1 if index < remainder else 0)
-            owed_amount = Decimal(share_cents) / Decimal(100)
-            split_rows.append((expense_id, user_id, owed_amount, 0))
-
+        split_rows = expense_split_rows(expense_id, participant_ids, total_cents)
         cur.executemany(
             "INSERT INTO expense_splits (expense_id,user_id,owed_amount,is_settled) VALUES (%s,%s,%s,%s)",
             split_rows,
@@ -1247,7 +1337,8 @@ def add_expense(trip_id):
             "description": description,
             "expense_date": expense_date.isoformat(),
             "split_count": len(split_rows),
-            "message": "Expense added and split equally among trip members",
+            "participant_ids": participant_ids,
+            "message": "Expense added and split equally among selected trip members",
         }), 201
     except Error as exc:
         conn.rollback()
@@ -1360,6 +1451,8 @@ def get_trip_balances(trip_id):
 @require_resource_access("expenses", "expense_id")
 def update_expense(expense_id):
     d = data()
+    if not isinstance(d, dict):
+        return fail("Request body must be a JSON object")
     conn = get_connection()
     cur = conn.cursor()
     try:
@@ -1375,13 +1468,17 @@ def update_expense(expense_id):
         cur.execute(
             "SELECT user_id FROM expense_splits WHERE expense_id=%s ORDER BY user_id",
             (expense_id,))
-        member_ids = [row[0] for row in cur.fetchall()]
-        if not member_ids:
+        existing_participant_ids = [row[0] for row in cur.fetchall()]
+        if not existing_participant_ids:
             return fail("Expense has no existing split records", 409)
 
-        paid_by = d.get("paid_by", old_paid_by)
-        if not isinstance(paid_by, int) or isinstance(paid_by, bool) or paid_by not in member_ids:
-            return fail("paid_by must be one of the members in this expense's split", 400)
+        if "paid_by" in d and (
+            not isinstance(d["paid_by"], int)
+            or isinstance(d["paid_by"], bool)
+            or d["paid_by"] != g.user_id
+        ):
+            return fail("The authenticated user must be the expense payer", 400)
+        paid_by = old_paid_by
 
         description = str(d.get("description", old_description)).strip()
         if not description or len(description) > 255:
@@ -1404,11 +1501,18 @@ def update_expense(expense_id):
         except (InvalidOperation, ValueError):
             return fail("a valid amount is required", 400)
 
-        base_share, remainder = divmod(total_cents, len(member_ids))
-        split_rows = []
-        for index, user_id in enumerate(member_ids):
-            share_cents = base_share + (1 if index < remainder else 0)
-            split_rows.append((expense_id, user_id, Decimal(share_cents) / Decimal(100), 0))
+        cur.execute(
+            "SELECT user_id FROM trip_members WHERE trip_id=%s ORDER BY user_id",
+            (trip_id,),
+        )
+        current_member_ids = {row[0] for row in cur.fetchall()}
+        participant_ids = validated_expense_participants(
+            d.get("participant_ids", existing_participant_ids),
+            current_member_ids,
+        )
+        if participant_ids is None:
+            return fail("participant_ids must contain distinct trip members", 400)
+        split_rows = expense_split_rows(expense_id, participant_ids, total_cents)
 
         cur.execute(
             "UPDATE expenses SET paid_by=%s,amount=%s,description=%s,expense_date=%s WHERE id=%s",
@@ -1428,6 +1532,7 @@ def update_expense(expense_id):
             "description": description,
             "expense_date": serialize_expense_date(expense_date),
             "split_count": len(split_rows),
+            "participant_ids": participant_ids,
         }), 200
     except Error as exc:
         conn.rollback()
@@ -1456,17 +1561,28 @@ def delete_expense(expense_id):
 @require_trip_access()
 def add_settlement(trip_id):
     d = data()
-    paid_by, paid_to = d.get("paid_by"), d.get("paid_to")
+    if not isinstance(d, dict):
+        return fail("Request body must be a JSON object")
+    if "paid_by" in d and (
+        not isinstance(d["paid_by"], int)
+        or isinstance(d["paid_by"], bool)
+        or d["paid_by"] != g.user_id
+    ):
+        return fail("The authenticated user must be the settlement sender", 400)
+    paid_by, paid_to = g.user_id, d.get("paid_to")
     note = str(d.get("note", "")).strip() or None
-    if (not isinstance(paid_by, int) or isinstance(paid_by, bool) or
-            not isinstance(paid_to, int) or isinstance(paid_to, bool)):
-        return fail("integer paid_by and paid_to are required")
+    if not isinstance(paid_to, int) or isinstance(paid_to, bool):
+        return fail("integer paid_to is required")
     if paid_by == paid_to:
         return fail("A member cannot settle with themselves")
+    if note and len(note) > 255:
+        return fail("note must be 255 characters or fewer")
     try:
         amount = Decimal(str(d.get("amount", "")))
         if not amount.is_finite() or amount <= 0 or amount.as_tuple().exponent < -2:
             return fail("amount must be positive with at most 2 decimal places")
+        if int(amount * 100) > 9_999_999_999:
+            return fail("amount exceeds the supported limit")
     except (InvalidOperation, ValueError):
         return fail("a valid amount is required")
 

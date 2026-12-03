@@ -6,7 +6,7 @@ export default function TripOverview({ trip }) {
   const details = [
     trip.start_date && { label: 'WHEN', value: displayDate(trip.start_date) },
     duration && { label: 'HOW LONG', value: `${duration} ${duration === 1 ? 'day' : 'days'}` },
-    trip.traveller_count && { label: 'THE CREW', value: `${trip.traveller_count} ${trip.traveller_count === 1 ? 'traveller' : 'travellers'}` },
+    Number.isInteger(Number(trip.member_count)) && { label: 'THE CREW', value: `${trip.member_count} ${Number(trip.member_count) === 1 ? 'member' : 'members'}${trip.traveller_count ? ` · capacity ${trip.traveller_count}` : ''}` },
     trip.accommodation_type && { label: 'STAY', value: trip.accommodation_type.replaceAll('_', ' ') },
     trip.budget_per_person && { label: 'BUDGET PER PERSON', value: money(trip.budget_per_person) },
     trip.status && { label: 'STATUS', value: trip.status },

@@ -1,6 +1,6 @@
 # SplitTrip merged backend
 
-This is one Flask application using **MySQL**. It combines the original user/trip/member/itinerary API with the teammate's expense creation and equal-splitting logic. The teammate's SQLite database (`trip_v2.db`) is not used by this merged version.
+This is one Flask application using **MySQL**. It combines the user/trip/member/itinerary API with expense recording, custom equal splits, balances, and settlement tracking. The teammate's SQLite database (`trip_v2.db`) is not used by this merged version.
 
 ## Project structure
 
@@ -94,7 +94,11 @@ Health check: `GET http://127.0.0.1:5000/health`
 | PATCH/DELETE | `/api/itinerary/<item_id>` | Update/delete itinerary item |
 | PATCH | `/api/trips/<id>/itinerary/schedule` | Atomically reorder activities and recalculate the day's times; accepts `day_number`, all non-meal `activity_ids` in desired order, and optional `duration_updates` |
 | POST/GET | `/api/trips/<id>/expenses` | Add/list expenses |
+| PATCH/DELETE | `/api/expenses/<expense_id>` | Update/delete an expense |
 | GET | `/api/expenses/<expense_id>/splits` | List the calculated shares for an expense |
+| GET | `/api/trips/<id>/balances` | Calculate member balances from expense splits and settlements |
+| GET/POST | `/api/trips/<id>/settlements` | List/record settlements |
+| DELETE | `/api/settlements/<settlement_id>` | Delete a settlement |
 
 ## Expense request example
 
@@ -104,24 +108,26 @@ Body → raw → JSON:
 
 ```json
 {
-  "paid_by": 1,
   "amount": 100.00,
   "description": "Dinner",
-  "expense_date": "2026-12-01"
+  "expense_date": "2026-12-01",
+  "participant_ids": [1, 3]
 }
 ```
 
-`expense_date` is optional; when omitted, the backend uses the current date. Dates must use `YYYY-MM-DD`. The backend splits the amount equally among the trip's **current members**, including the payer. Any leftover paise from a split is distributed one paise at a time so the shares add up exactly to the expense total. The payer must be a member of that trip.
+`expense_date` and `participant_ids` are optional; when participants are omitted, all current trip members share the expense. Dates must use `YYYY-MM-DD`. The authenticated user is always the payer; a request cannot select another payer. Shares are split equally among the selected trip members in cents, with any remainder distributed one paise at a time so the shares add up exactly to the expense total.
 
 Then inspect the shares with:
 
 `GET http://127.0.0.1:5000/api/expenses/1/splits`
 
+For invitations, `trips.traveller_count` is the trip's existing member capacity. Active members and pending invitations both reserve capacity; an invitation or acceptance that would exceed it is rejected.
+
 ## Important integration notes
 
 - Both modules now use the same MySQL database and the same `users`, `trips`, and `trip_members` records.
 - The teammate's SQLite `trip_v2.db` is deliberately not connected. Its data is not automatically copied into MySQL.
-- Expense creation and equal split records are included. Expense editing/deletion, net balance summaries, payment recording, and settlement workflows are **not** implemented by the teammate's pasted code and remain to be built/tested.
+- Expense shares are persisted in `expense_splits`; balances use those stored shares. Settlement senders are always the authenticated user, while recipients must be trip members.
 - Authenticated API requests use Flask's signed, HttpOnly, SameSite=Lax session cookie. The cookie is Secure in production by default; local HTTP development keeps it non-Secure. Set a unique, unpredictable `SECRET_KEY` before starting the backend; production startup fails if it is missing.
 - The default currency is an account preference only; changing it does not rewrite existing trip or expense amounts. Password changes retain the current session.
 - Trip, itinerary, expense, balance, and settlement data is available only to the trip owner or a trip member. Only the trip owner can edit trip details or manage membership. Browser requests include credentials, and credentialed CORS is limited to the configured frontend origins.
